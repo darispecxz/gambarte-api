@@ -21,5 +21,6 @@ class Kernel extends HttpKernel
         'throttle' => \Illuminate\Routing\Middleware\ThrottleRequests::class,
         'jwt'      => \App\Modules\Auth\Middleware\JwtMiddleware::class,
         'role'     => \App\Modules\Auth\Middleware\RoleMiddleware::class,
+        'hermes.service' => \App\Modules\Auth\Middleware\HermesServiceMiddleware::class,
     ];
 }

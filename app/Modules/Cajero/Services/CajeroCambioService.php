@@ -4,6 +4,7 @@ namespace App\Modules\Cajero\Services;
 
 use App\Modules\Shared\Database\RawConnection as DB;
 use App\Modules\Facturacion\FacturacionService;
+use App\Modules\Facturacion\FacturacionPendienteService;
 use App\Modules\Cajero\Services\TripleOperacionService;
 
 class CajeroCambioService
@@ -838,15 +839,34 @@ class CajeroCambioService
                 'num_doc_identidad'  => mb_strtoupper(trim($cliente['num_doc_identidad'] ?? '')),
             ];
 
-            $facturaData = $facturacionService->facturarCambio(
-                (int) $idCambio,
-                $idOperacion,
-                $idAgencia,
-                $loginUsuario,
-                $cambioData,
-                $clienteFacturacion,
-                $fecRegOpe
-            );
+            try {
+                $facturaData = $facturacionService->facturarCambio(
+                    (int) $idCambio,
+                    $idOperacion,
+                    $idAgencia,
+                    $loginUsuario,
+                    $cambioData,
+                    $clienteFacturacion,
+                    $fecRegOpe
+                );
+            } catch (\RuntimeException $e) {
+                (new FacturacionPendienteService())->encolarCambio(
+                    (int) $idCambio,
+                    $idOperacion,
+                    $idAgencia,
+                    $loginUsuario,
+                    $cambioData,
+                    $clienteFacturacion,
+                    $fecRegOpe,
+                    $e->getMessage()
+                );
+                $facturaData = [
+                    'numero_factura' => null,
+                    'estado' => 'PENDIENTE_CONFIGURACION',
+                    'pendiente' => true,
+                    'mensaje' => 'La operación fue registrada. La factura se emitirá al restablecerse la configuración fiscal.',
+                ];
+            }
 
             // 7. Asiento contable (o encolar en pos_asiento_pendiente si falla)
             // Resolver cuentas bancarias para partidas contables

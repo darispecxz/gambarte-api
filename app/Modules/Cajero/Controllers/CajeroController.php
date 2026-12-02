@@ -71,12 +71,14 @@ class CajeroController extends ApiController
             return $this->error('Parámetro montos debe ser un array', 400);
         }
 
+        $uuid = trim((string) $request->input('uuid', ''));
         $result = $this->session->apertura(
             $codUsuario,
             $idAgencia,
             $idCaja,
             $montos,
-            $request->ip()
+            $request->ip(),
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
         );
 
         if (!$result['success']) {
@@ -103,13 +105,15 @@ class CajeroController extends ApiController
             return $this->error('Parámetro montos debe ser un array', 400);
         }
 
+        $uuid = trim((string) $request->input('uuid', ''));
         $result = $this->session->cierre(
             $codUsuario,
             $idAgencia,
             $idCaja,
             $montos,
             $request->ip(),
-            $justificacion
+            $justificacion,
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
         );
 
         if (!$result['success']) {
@@ -135,12 +139,14 @@ class CajeroController extends ApiController
             return $this->error('Parámetro montos debe ser un array', 400);
         }
 
+        $uuid = trim((string) $request->input('uuid', ''));
         $result = $this->session->cierreConApertura(
             $codUsuario,
             $idAgencia,
             $idCaja,
             $montos,
-            $request->ip()
+            $request->ip(),
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
         );
 
         if (!$result['success']) {

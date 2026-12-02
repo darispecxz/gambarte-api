@@ -21,6 +21,16 @@ class CajeroMovimientosController extends ApiController
         return $request->attributes->get('jwt_claims');
     }
 
+    /** Idempotency-Key: UUID del cliente, estable entre reintentos. Error 400 si falta o es inválido. */
+    private function requireUuid(Request $request)
+    {
+        $uuid = trim((string) $request->input('uuid', ''));
+        if (!$uuid || !CajeroMovimientosService::esUuidValido($uuid)) {
+            return $this->error('uuid válido es requerido (clave de idempotencia).', 400);
+        }
+        return $uuid;
+    }
+
     public function solicitarFondos(Request $request): JsonResponse
     {
         $claims     = $this->claims($request);
@@ -50,8 +60,10 @@ class CajeroMovimientosController extends ApiController
 
         if (!$idCaja) return $this->error('id_caja es requerido', 400);
         if ($monto <= 0) return $this->error('monto debe ser mayor a 0', 400);
+        $uuid = $this->requireUuid($request);
+        if ($uuid instanceof JsonResponse) return $uuid;
 
-        $result = $this->service->traspasoBoveda($codUsuario, $idAgencia, $idCaja, $monto, $concepto, (array) $request->input('cortes', []), $request->ip());
+        $result = $this->service->traspasoBoveda($codUsuario, $idAgencia, $idCaja, $monto, $concepto, (array) $request->input('cortes', []), $request->ip(), $uuid);
         return $result['success'] ? $this->ok($result['data'], $result['message']) : $this->error($result['message'], 422);
     }
 
@@ -69,8 +81,10 @@ class CajeroMovimientosController extends ApiController
         if (!$idCajaOrigen) return $this->error('id_caja_origen es requerido', 400);
         if (!$idCajaDestino) return $this->error('id_caja_destino es requerido', 400);
         if ($monto <= 0) return $this->error('monto debe ser mayor a 0', 400);
+        $uuid = $this->requireUuid($request);
+        if ($uuid instanceof JsonResponse) return $uuid;
 
-        $result = $this->service->traspasoCajero($codUsuario, $idAgencia, $idCajaOrigen, $idCajaDestino, $monto, $concepto, (array) $request->input('cortes', []), $request->ip());
+        $result = $this->service->traspasoCajero($codUsuario, $idAgencia, $idCajaOrigen, $idCajaDestino, $monto, $concepto, (array) $request->input('cortes', []), $request->ip(), $uuid);
         return $result['success'] ? $this->ok($result['data'], $result['message']) : $this->error($result['message'], 422);
     }
 
@@ -88,8 +102,10 @@ class CajeroMovimientosController extends ApiController
         if (!$idBovedaOrigen) return $this->error('id_boveda_origen es requerido', 400);
         if (!$idBovedaDestino) return $this->error('id_boveda_destino es requerido', 400);
         if ($monto <= 0) return $this->error('monto debe ser mayor a 0', 400);
+        $uuid = $this->requireUuid($request);
+        if ($uuid instanceof JsonResponse) return $uuid;
 
-        $result = $this->service->transferenciaBoveda($codUsuario, $idAgencia, $idBovedaOrigen, $idBovedaDestino, $monto, $concepto, (array) $request->input('cortes', []), $request->ip());
+        $result = $this->service->transferenciaBoveda($codUsuario, $idAgencia, $idBovedaOrigen, $idBovedaDestino, $monto, $concepto, (array) $request->input('cortes', []), $request->ip(), $uuid);
         return $result['success'] ? $this->ok($result['data'], $result['message']) : $this->error($result['message'], 422);
     }
 
@@ -109,10 +125,12 @@ class CajeroMovimientosController extends ApiController
         if (!$idCaja) return $this->error('id_caja es requerido', 400);
         if (!$idAgenciaDestino) return $this->error('id_agencia_destino es requerido', 400);
         if ($monto <= 0) return $this->error('monto debe ser mayor a 0', 400);
+        $uuid = $this->requireUuid($request);
+        if ($uuid instanceof JsonResponse) return $uuid;
 
         $result = $this->service->transferenciaCajaAgencia(
             $codUsuario, $idAgencia, $idCaja, $idAgenciaDestino, $monto, $concepto,
-            (array) $request->input('cortes', []), $request->ip(), $idBovedaDestino
+            (array) $request->input('cortes', []), $request->ip(), $idBovedaDestino, $uuid
         );
         return $result['success'] ? $this->ok($result['data'], $result['message']) : $this->error($result['message'], 422);
     }
@@ -134,44 +152,83 @@ class CajeroMovimientosController extends ApiController
         if ($monto <= 0) return $this->error('monto debe ser mayor a 0', 400);
         if (!$concepto) return $this->error('concepto es requerido', 400);
         if (!in_array($origen, ['caja', 'banca'])) return $this->error('origen debe ser caja o banca', 400);
+        $uuid = $this->requireUuid($request);
+        if ($uuid instanceof JsonResponse) return $uuid;
 
-        $result = $this->service->egreso($codUsuario, $idAgencia, $idCaja, $monto, $concepto, $request->ip(), $origen, $beneficiario, $categoria);
+        $result = $this->service->egreso($codUsuario, $idAgencia, $idCaja, $monto, $concepto, $request->ip(), $origen, $beneficiario, $categoria, $uuid);
         return $result['success'] ? $this->ok($result['data'], $result['message']) : $this->error($result['message'], 422);
+    }
+
+    /** Extensiones por MIME real permitido en comprobantes. */
+    private const COMPROBANTE_MIME = [
+        'application/pdf' => 'pdf',
+        'image/jpeg'      => 'jpg',
+        'image/png'       => 'png',
+    ];
+
+    /**
+     * Valida el archivo por su MIME REAL (finfo), le asigna un nombre aleatorio no
+     * predecible y lo guarda fuera de `public` (storage/app). Devuelve
+     * ['path','abs'] o ['error'] si el tipo real no está permitido.
+     */
+    private function guardarArchivoComprobante($file, string $subdir): array
+    {
+        if (!$file || !$file->isValid()) {
+            return ['error' => 'Archivo de comprobante es requerido'];
+        }
+        if ($file->getSize() > 5 * 1024 * 1024) {
+            return ['error' => 'El archivo no debe superar 5MB'];
+        }
+
+        $finfo = new \finfo(FILEINFO_MIME_TYPE);
+        $mime  = (string) $finfo->file($file->getRealPath());
+        if (!isset(self::COMPROBANTE_MIME[$mime])) {
+            return ['error' => 'Formato no permitido. Use PDF, JPG o PNG.'];
+        }
+        $ext = self::COMPROBANTE_MIME[$mime];
+
+        $directory = storage_path('app/comprobantes/' . $subdir);
+        if (!is_dir($directory) && !mkdir($directory, 0755, true) && !is_dir($directory)) {
+            return ['error' => 'No se pudo preparar el almacenamiento del comprobante'];
+        }
+
+        $storedName = bin2hex(random_bytes(16)) . '.' . $ext; // aleatorio, no predecible
+        $file->move($directory, $storedName);
+
+        return [
+            'path' => 'comprobantes/' . $subdir . '/' . $storedName,
+            'abs'  => $directory . DIRECTORY_SEPARATOR . $storedName,
+        ];
     }
 
     public function subirComprobanteEgreso(Request $request): JsonResponse
     {
         $claims     = $this->claims($request);
-        $codUsuario = $claims['user']['cod_usuario'];
+        $codUsuario = (int) $claims['user']['cod_usuario'];
+        $idAgencia  = (int) $claims['agencia']['id_agencia'];
         $idEgreso   = (int) $request->input('id_egreso');
 
         if (!$idEgreso) return $this->error('id_egreso es requerido', 400);
 
-        $file = $request->file('comprobante');
-        if (!$file || !$file->isValid()) {
-            return $this->error('Archivo de comprobante es requerido', 400);
+        $rol = (int) ($claims['rol']['id_rol'] ?? 0);
+        $esCajero = in_array($rol, [1, 4, 6], true);
+
+        // 1) Ownership ANTES de tocar el disco.
+        $perm = $this->service->validarEgresoParaComprobante($idEgreso, $codUsuario, $idAgencia, $esCajero);
+        if (!$perm['success']) return $this->error($perm['message'], 403);
+
+        // 2) Validar MIME real + guardar con nombre aleatorio fuera de public.
+        $stored = $this->guardarArchivoComprobante($request->file('comprobante'), 'egresos');
+        if (isset($stored['error'])) return $this->error($stored['error'], 400);
+
+        // 3) Persistir. El nombre original solo se guarda como metadato (se escapa al mostrarse).
+        $fileName = (string) $request->file('comprobante')->getClientOriginalName();
+        $result = $this->service->subirComprobanteEgreso($idEgreso, $stored['path'], $fileName, $codUsuario, $esCajero ? 'cajero' : 'contador');
+        if (!$result['success']) {
+            if (is_file($stored['abs'])) unlink($stored['abs']);
+            return $this->error($result['message'], 422);
         }
-
-        $allowedExt = ['pdf', 'jpg', 'jpeg', 'png'];
-        $ext = strtolower($file->getClientOriginalExtension());
-        if (!in_array($ext, $allowedExt)) {
-            return $this->error('Formato no permitido. Use: ' . implode(', ', $allowedExt), 400);
-        }
-
-        if ($file->getSize() > 5 * 1024 * 1024) {
-            return $this->error('El archivo no debe superar 5MB', 400);
-        }
-
-        $fileName = $file->getClientOriginalName();
-        $storedName = 'egreso_' . $idEgreso . '_' . time() . '.' . $ext;
-        $file->move(storage_path('app/comprobantes/egresos'), $storedName);
-        $filePath = 'comprobantes/egresos/' . $storedName;
-
-        $rol = $claims['rol']['id_rol'] ?? 0;
-        $esCajero = in_array((int) $rol, [1, 4, 6]);
-
-        $result = $this->service->subirComprobanteEgreso($idEgreso, $filePath, $fileName, $codUsuario, $esCajero ? 'cajero' : 'contador');
-        return $result['success'] ? $this->ok(['path' => $filePath], $result['message']) : $this->error($result['message'], 422);
+        return $this->ok(['path' => $stored['path']], $result['message']);
     }
 
     public function subirComprobanteIngreso(Request $request): JsonResponse
@@ -180,38 +237,24 @@ class CajeroMovimientosController extends ApiController
         $codUsuario = (int) $claims['user']['cod_usuario'];
         $idAgencia = (int) $claims['agencia']['id_agencia'];
         $uuid = trim((string) $request->input('uuid'));
-        $file = $request->file('comprobante');
-
         if (!$uuid) return $this->error('uuid es requerido', 400);
-        if (!$file || !$file->isValid()) return $this->error('Archivo de comprobante es requerido', 400);
 
-        $allowedExt = ['pdf', 'jpg', 'jpeg', 'png'];
-        $ext = strtolower($file->getClientOriginalExtension());
-        if (!in_array($ext, $allowedExt, true)) {
-            return $this->error('Formato no permitido. Use: ' . implode(', ', $allowedExt), 400);
-        }
-        if ($file->getSize() > 5 * 1024 * 1024) {
-            return $this->error('El archivo no debe superar 5MB', 400);
+        // 1) Ownership ANTES de tocar el disco.
+        if (!$this->service->operacionPertenece($uuid, 'ingreso', $codUsuario, $idAgencia)) {
+            return $this->error('El ingreso no existe o no le pertenece', 403);
         }
 
-        $directory = storage_path('app/comprobantes/ingresos');
-        if (!is_dir($directory) && !mkdir($directory, 0755, true) && !is_dir($directory)) {
-            return $this->error('No se pudo preparar el almacenamiento del comprobante', 500);
-        }
+        // 2) Validar MIME real + guardar con nombre aleatorio fuera de public.
+        $stored = $this->guardarArchivoComprobante($request->file('comprobante'), 'ingresos');
+        if (isset($stored['error'])) return $this->error($stored['error'], 400);
 
-        $fileName = $file->getClientOriginalName();
-        $storedName = 'ingreso_' . preg_replace('/[^a-zA-Z0-9-]/', '', $uuid) . '_' . time() . '.' . $ext;
-        $file->move($directory, $storedName);
-        $filePath = 'comprobantes/ingresos/' . $storedName;
-
-        $result = $this->service->subirComprobanteIngreso($uuid, $filePath, $fileName, $codUsuario, $idAgencia);
+        $fileName = (string) $request->file('comprobante')->getClientOriginalName();
+        $result = $this->service->subirComprobanteIngreso($uuid, $stored['path'], $fileName, $codUsuario, $idAgencia);
         if (!$result['success']) {
-            $storedPath = $directory . DIRECTORY_SEPARATOR . $storedName;
-            if (is_file($storedPath)) unlink($storedPath);
+            if (is_file($stored['abs'])) unlink($stored['abs']);
             return $this->error($result['message'], 422);
         }
-
-        return $this->ok(['path' => $filePath], $result['message']);
+        return $this->ok(['path' => $stored['path']], $result['message']);
     }
 
     public function subirComprobanteTransaccionBancaria(Request $request): JsonResponse
@@ -220,34 +263,42 @@ class CajeroMovimientosController extends ApiController
         $codUsuario = (int) $claims['user']['cod_usuario'];
         $idAgencia = (int) $claims['agencia']['id_agencia'];
         $uuid = trim((string) $request->input('uuid'));
-        $file = $request->file('comprobante');
-
         if (!$uuid) return $this->error('uuid es requerido', 400);
-        if (!$file || !$file->isValid()) return $this->error('Archivo de comprobante es requerido', 400);
 
-        $allowedExt = ['pdf', 'jpg', 'jpeg', 'png'];
-        $ext = strtolower($file->getClientOriginalExtension());
-        if (!in_array($ext, $allowedExt, true)) return $this->error('Formato no permitido. Use: ' . implode(', ', $allowedExt), 400);
-        if ($file->getSize() > 5 * 1024 * 1024) return $this->error('El archivo no debe superar 5MB', 400);
-
-        $directory = storage_path('app/comprobantes/transacciones-bancarias');
-        if (!is_dir($directory) && !mkdir($directory, 0755, true) && !is_dir($directory)) {
-            return $this->error('No se pudo preparar el almacenamiento del comprobante', 500);
+        // 1) Ownership ANTES de tocar el disco.
+        if (!$this->service->operacionPertenece($uuid, 'transaccion_bancaria', $codUsuario, $idAgencia)) {
+            return $this->error('La transacción no existe o no le pertenece', 403);
         }
 
-        $fileName = $file->getClientOriginalName();
-        $storedName = 'transaccion_' . preg_replace('/[^a-zA-Z0-9-]/', '', $uuid) . '_' . time() . '.' . $ext;
-        $file->move($directory, $storedName);
-        $filePath = 'comprobantes/transacciones-bancarias/' . $storedName;
+        // 2) Validar MIME real + guardar con nombre aleatorio fuera de public.
+        $stored = $this->guardarArchivoComprobante($request->file('comprobante'), 'transacciones-bancarias');
+        if (isset($stored['error'])) return $this->error($stored['error'], 400);
 
-        $result = $this->service->subirComprobanteTransaccionBancaria($uuid, $filePath, $fileName, $codUsuario, $idAgencia);
+        $fileName = (string) $request->file('comprobante')->getClientOriginalName();
+        $result = $this->service->subirComprobanteTransaccionBancaria($uuid, $stored['path'], $fileName, $codUsuario, $idAgencia);
         if (!$result['success']) {
-            $storedPath = $directory . DIRECTORY_SEPARATOR . $storedName;
-            if (is_file($storedPath)) unlink($storedPath);
+            if (is_file($stored['abs'])) unlink($stored['abs']);
             return $this->error($result['message'], 422);
         }
+        return $this->ok(['path' => $stored['path']], $result['message']);
+    }
 
-        return $this->ok(['path' => $filePath], $result['message']);
+    /** Descarga autorizada del comprobante de un egreso (stream desde storage, no público). */
+    public function descargarComprobanteEgreso(Request $request, int $id)
+    {
+        $claims    = $this->claims($request);
+        $idAgencia = (int) $claims['agencia']['id_agencia'];
+        $tipo      = $request->query('tipo') === 'aprobacion' ? 'aprobacion' : 'cajero';
+
+        $comp = $this->service->comprobanteEgresoArchivo($id, $idAgencia, $tipo);
+        if (!$comp) return $this->error('Comprobante no disponible', 404);
+
+        $abs = storage_path('app/' . $comp['path']);
+        if (!is_file($abs)) return $this->error('Archivo no encontrado', 404);
+
+        // El nombre original se escapa para la cabecera (evita inyección en Content-Disposition).
+        $nombre = preg_replace('/[^A-Za-z0-9._-]/', '_', (string) ($comp['nombre'] ?: basename($abs)));
+        return response()->file($abs, ['Content-Disposition' => 'inline; filename="' . $nombre . '"']);
     }
 
     public function egresosPendientes(Request $request): JsonResponse
@@ -331,8 +382,10 @@ class CajeroMovimientosController extends ApiController
             return $this->error('categoria no es válida', 400);
         }
         if (mb_strlen($entregadoPor) > 200) return $this->error('entregado_por no debe superar 200 caracteres', 400);
+        $uuid = $this->requireUuid($request);
+        if ($uuid instanceof JsonResponse) return $uuid;
 
-        $result = $this->service->ingreso($codUsuario, $idAgencia, $idCaja, $monto, $concepto, $request->ip(), $origen, $entregadoPor, $categoria);
+        $result = $this->service->ingreso($codUsuario, $idAgencia, $idCaja, $monto, $concepto, $request->ip(), $origen, $entregadoPor, $categoria, $uuid);
         return $result['success'] ? $this->ok($result['data'], $result['message']) : $this->error($result['message'], 422);
     }
 
@@ -429,6 +482,16 @@ class CajeroMovimientosController extends ApiController
         $idAgencia = $claims['agencia']['id_agencia'];
 
         return $this->ok($this->service->bovedasDisponibles($idAgencia));
+    }
+
+    /** Bóvedas abiertas hoy (cualquier agencia) para elegir destino de transferencia. */
+    public function bovedasAbiertas(Request $request): JsonResponse
+    {
+        $idMoneda  = (int) $request->query('id_moneda');
+        $excluir   = (int) $request->query('excluir', 0);
+        if (!$idMoneda) return $this->error('id_moneda es requerido', 400);
+
+        return $this->ok($this->service->bovedasAbiertas($idMoneda, $excluir));
     }
 
     public function cuentasBancariasCobro(Request $request): JsonResponse

@@ -34,18 +34,136 @@ class CajeroQueryService
         $cajas = DB::select($sql, [':cod_usuario' => $codUsuario, ':id_agencia' => $idAgencia]);
         $hoy = date('Y-m-d');
 
-        $bovedaAbierta = $this->isBovedaAbierta($idAgencia);
-
-        foreach ($cajas as &$caja) {
-            $caja['saldo_actual'] = $this->saldoActual((int) $caja['id_caja'], $hoy);
-            $caja['sesion_hoy']   = $this->sesionHoy((int) $caja['id_caja'], $hoy);
-            $caja['boveda_disponible'] = $bovedaAbierta
-                ? $this->bovedaDisponible((int) $caja['id_agencia'], (int) $caja['id_moneda'], $hoy)
-                : null;
-            $caja['boveda_abierta'] = $bovedaAbierta;
+        if (!$cajas) {
+            return $cajas;
         }
 
+        $bovedaAbierta = $this->isBovedaAbierta($idAgencia);
+
+        // Carga en lote (número constante de consultas, sin N+1):
+        $ids      = array_map(static fn ($c) => (int) $c['id_caja'], $cajas);
+        $arqueos  = $this->arqueosHoyCajaLote($ids, $hoy);        // apertura/cierre del día por caja
+        $saldos   = $this->balance->saldoCajaLote($ids, $hoy);    // saldo disponible por caja
+
+        // Bóveda disponible por moneda (solo si hay alguna bóveda abierta hoy).
+        $bovedaPorMoneda   = []; // id_moneda => ['id_boveda' => int, 'minimo' => float]
+        $saldoBovedaPorId  = []; // id_boveda => float
+        if ($bovedaAbierta) {
+            $monedas = array_values(array_unique(array_map(static fn ($c) => (int) $c['id_moneda'], $cajas)));
+            if ($monedas) {
+                $ph = [];
+                $params = [':ag' => $idAgencia];
+                foreach ($monedas as $i => $m) {
+                    $k = ":m{$i}";
+                    $ph[] = $k;
+                    $params[$k] = $m;
+                }
+                $bovedas = DB::select(
+                    "SELECT id_boveda, id_moneda, minimo
+                       FROM boveda
+                      WHERE id_agencia = :ag AND id_moneda IN (" . implode(', ', $ph) . ")",
+                    $params
+                );
+                foreach ($bovedas as $b) {
+                    $m = (int) $b['id_moneda'];
+                    // Primera bóveda por moneda (equivale al selectOne unitario).
+                    if (!isset($bovedaPorMoneda[$m])) {
+                        $bovedaPorMoneda[$m] = ['id_boveda' => (int) $b['id_boveda'], 'minimo' => (float) $b['minimo']];
+                    }
+                }
+                $bovIds = array_map(static fn ($x) => $x['id_boveda'], array_values($bovedaPorMoneda));
+                $saldoBovedaPorId = $this->balance->saldoBovedaLote($bovIds, $hoy);
+            }
+        }
+
+        foreach ($cajas as &$caja) {
+            $idc = (int) $caja['id_caja'];
+
+            $caja['saldo_actual'] = $saldos[$idc] ?? 0.0;
+            $caja['sesion_hoy']   = $this->sesionDesde($arqueos[$idc]['A'] ?? null, $arqueos[$idc]['C'] ?? null);
+
+            $bovedaDisponible = null;
+            if ($bovedaAbierta) {
+                $m = (int) $caja['id_moneda'];
+                if (isset($bovedaPorMoneda[$m])) {
+                    $saldoBoveda = $saldoBovedaPorId[$bovedaPorMoneda[$m]['id_boveda']] ?? 0.0;
+                    $bovedaDisponible = max(0, $saldoBoveda - $bovedaPorMoneda[$m]['minimo']);
+                }
+            }
+            $caja['boveda_disponible'] = $bovedaDisponible;
+            $caja['boveda_abierta']    = $bovedaAbierta;
+        }
+        unset($caja);
+
         return $cajas;
+    }
+
+    /**
+     * Arqueos de apertura ('A') y cierre ('C') del día para varias cajas en una
+     * sola consulta. Devuelve [id_caja => ['A' => fila|ausente, 'C' => fila]],
+     * donde cada fila trae `saldo` y `fec_crea_saldo`. Si hay más de una fila por
+     * tipo (no debería), gana la más reciente, como el `LIMIT 1` unitario.
+     *
+     * @param int[] $ids
+     */
+    private function arqueosHoyCajaLote(array $ids, string $fecha): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $ids)));
+        if (!$ids) {
+            return [];
+        }
+
+        $ph = [];
+        $params = [':a' => 'A', ':c' => 'C', ':fecha' => $fecha];
+        foreach ($ids as $i => $v) {
+            $k = ":id{$i}";
+            $ph[] = $k;
+            $params[$k] = $v;
+        }
+
+        $rows = DB::select(
+            "SELECT id_caja, conciliacion, saldo, fec_crea_saldo
+               FROM saldo_caja
+              WHERE id_caja IN (" . implode(', ', $ph) . ")
+                AND conciliacion IN (:a, :c)
+                AND DATE(fec_crea_saldo) = :fecha
+              ORDER BY fec_crea_saldo ASC",
+            $params
+        );
+
+        $out = [];
+        foreach ($rows as $r) {
+            // ASC + sobrescritura → gana la fila más reciente por (caja, tipo).
+            $out[(int) $r['id_caja']][$r['conciliacion']] = $r;
+        }
+        return $out;
+    }
+
+    /**
+     * Construye el estado de sesión del día a partir de las filas de apertura y
+     * cierre ya cargadas. Mismo contrato que {@see sesionHoy()}.
+     */
+    private function sesionDesde(?array $apertura, ?array $cierre): array
+    {
+        if (!$apertura) {
+            return ['estado' => 'sin_abrir'];
+        }
+
+        if ($cierre) {
+            return [
+                'estado'         => 'cerrada',
+                'saldo_apertura' => (float) $apertura['saldo'],
+                'hora_apertura'  => $apertura['fec_crea_saldo'],
+                'saldo_cierre'   => (float) $cierre['saldo'],
+                'hora_cierre'    => $cierre['fec_crea_saldo'],
+            ];
+        }
+
+        return [
+            'estado'         => 'abierta',
+            'saldo_apertura' => (float) $apertura['saldo'],
+            'hora_apertura'  => $apertura['fec_crea_saldo'],
+        ];
     }
 
     public function denominaciones(?int $idMoneda): array

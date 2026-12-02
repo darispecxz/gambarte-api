@@ -242,13 +242,20 @@ class CajeroGiroController extends ApiController
 
     public function comprobantePdf(int $id)
     {
-        $data = $this->service->obtenerComprobante($id);
-        if (!$data) {
-            return $this->error('Giro no encontrado', 404);
-        }
+        $result = $this->service->comprobantePdf($id);
+        return response($result['binary'], 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => "inline; filename=\"{$result['filename']}\"",
+        ]);
+    }
 
-        // TODO: generar PDF con DOMPDF igual que remesa
-        return $this->ok($data);
+    public function comprobantePagoPdf(int $id)
+    {
+        $result = $this->service->comprobantePagoPdf($id);
+        return response($result['binary'], 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => "inline; filename=\"{$result['filename']}\"",
+        ]);
     }
 
     public function facturaPdf(int $id)

@@ -90,6 +90,19 @@ class PosAdminController extends ApiController
         ]);
     }
 
+    public function cierresCaja(Request $request): JsonResponse
+    {
+        $fecha = $this->requireFecha($request, 'fecha');
+        $agencia = $this->intParam($request, 'agencia');
+        $holgura = (float) ($request->query('holgura', 1));
+
+        return $this->ok([
+            'fecha' => $fecha,
+            'holgura' => $holgura,
+            'cierres' => $this->service->cierresCaja($fecha, $agencia, $holgura),
+        ]);
+    }
+
     public function ratificarFalla(Request $request): JsonResponse
     {
         $idCaja     = (int) $request->input('id_caja');

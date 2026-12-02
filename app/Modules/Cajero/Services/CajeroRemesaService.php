@@ -203,7 +203,7 @@ class CajeroRemesaService
                    d.nombres, d.ape_pat, d.ape_mat,
                    d.id_tipo_doc_identidad_d, d.num_doc_identidad_d,
                    d.id_expedicion_d, d.domicilio, d.tel_dom,
-                   d.tel_trab, d.celular, d.cuenta, d.id_banco_chile
+                   d.tel_trab, d.celular, d.email, d.cuenta, d.id_banco_chile
             FROM destinatario d
             INNER JOIN remesa r ON d.id_destinatario = r.id_destinatario
             WHERE r.id_tipo_doc_identidad = :tipo
@@ -212,7 +212,7 @@ class CajeroRemesaService
             GROUP BY d.nombres, d.ape_pat, d.ape_mat,
                      d.id_tipo_doc_identidad_d, d.num_doc_identidad_d,
                      d.id_expedicion_d, d.domicilio, d.tel_dom,
-                     d.tel_trab, d.celular, d.cuenta, d.id_banco_chile
+                     d.tel_trab, d.celular, d.email, d.cuenta, d.id_banco_chile
             ORDER BY d.nombres, d.ape_pat, d.ape_mat
         ", [
             ':doc'  => mb_strtoupper(trim($documento)),
@@ -2064,6 +2064,8 @@ class CajeroRemesaService
                 ex.abreviatura AS expedicion_abr,
                 d.nombres AS dest_nombres, d.ape_pat AS dest_ape_pat, d.ape_mat AS dest_ape_mat,
                 d.celular AS dest_celular, d.domicilio AS dest_domicilio,
+                d.email AS dest_email, d.num_doc_identidad_d AS dest_documento,
+                td_dest.abreviatura AS dest_tipo_documento,
                 d.cuenta AS dest_cuenta, d.id_banco_chile AS dest_id_banco,
                 m_rec.abreviatura AS moneda_recibida,
                 m_ent.abreviatura AS moneda_enviada,
@@ -2071,6 +2073,7 @@ class CajeroRemesaService
                 dest.descripcion AS destino_desc,
                 u.login_usu AS login_usuario,
                 fpc.descripcion AS forma_pago_chile_desc,
+                fpc.requiere_cuenta AS forma_pago_requiere_cuenta,
                 pbc.nombre AS banco_chile_nombre
             FROM remesa r
             JOIN usuario_financiero uf ON uf.id = r.usuario_financiero_id
@@ -2080,6 +2083,7 @@ class CajeroRemesaService
             JOIN agencia a ON a.id_agencia = r.id_agencia
             LEFT JOIN destino dest ON dest.id_destino = r.id_destino
             LEFT JOIN tipo_doc_identidad td ON td.id_tipo_doc_identidad = r.id_tipo_doc_identidad
+            LEFT JOIN tipo_doc_identidad td_dest ON td_dest.id_tipo_doc_identidad = d.id_tipo_doc_identidad_d
             LEFT JOIN expedicion ex ON ex.id_expedicion = r.id_expedicion
             LEFT JOIN usuario u ON u.cod_usuario = r.cod_usuario
             LEFT JOIN pos_forma_pago_chile fpc ON fpc.id = r.id_forma_pago_chile
@@ -2123,9 +2127,15 @@ class CajeroRemesaService
         if ($pagoComision === 1 && $monRec === 2 && $totalBob > 0) {
             $monto = round($totalBob - $comisionBob, 2);
         }
-        $montoCobrado    = $pagoComision === 1 ? $totalBob : $monto;
-        $equivalenteUsd  = (float) ($r['total_cambio'] ?? 0);
         $totalClp        = (float) ($r['total_clp'] ?? 0);
+        $tipoCambioClp   = (float) ($r['tipo_cambio_clp'] ?? 0);
+        // Igual que el comprobante legacy: `total_cambio` es el importe de la
+        // remesa (en BOB en este flujo), no su equivalente en USD. El valor
+        // referencial se obtiene desde el importe que recibirá el beneficiario
+        // en CLP y la cotización CLP/USD registrada con la operación.
+        $equivalenteUsd  = $totalClp > 0 && $tipoCambioClp > 0
+            ? round($totalClp / $tipoCambioClp, 2)
+            : 0;
         $concepto        = mb_strtoupper(trim($r['destino'] ?? ''));
 
         $n = function ($v) { return number_format($v, 2, '.', ','); };
@@ -2133,7 +2143,10 @@ class CajeroRemesaService
         $opRows = '';
         $opRows .= "<tr><td class='lb'>DESTINO</td><td class='vr'>CHILE - {$destino}</td></tr>";
         $opRows .= "<tr><td class='lb'>POR ENTREGAR [{$monedaAbr}]</td><td class='vr'>{$n($monto)}</td></tr>";
-        $opRows .= "<tr><td class='lb'>RECIBIDO [{$monedaAbr}]</td><td class='vr'>{$n($montoCobrado)}</td></tr>";
+        // El comprobante legacy muestra el importe de la remesa. Cuando la
+        // comisión está incluida, `$monto` ya contiene el neto a entregar;
+        // el total pagado se conserva en `total_bob` para la facturación.
+        $opRows .= "<tr><td class='lb'>RECIBIDO [{$monedaAbr}]</td><td class='vr'>{$n($monto)}</td></tr>";
         $opRows .= "<tr><td class='lb'>COMISION [BOB]</td><td class='vr'>{$n($comisionBob)}</td></tr>";
         $opRows .= "<tr><td class='lb'>CORRESPONSAL [BOB]</td><td class='vr'>{$n($corresponsalBob)}</td></tr>";
         $opRows .= "<tr><td class='lb'>IVA [BOB]</td><td class='vr'>{$n($ivaBob)}</td></tr>";
@@ -2157,13 +2170,24 @@ class CajeroRemesaService
         $formaPagoChile = mb_strtoupper(trim($r['forma_pago_chile_desc'] ?? ''));
         $bancoChile     = mb_strtoupper(trim($r['banco_chile_nombre'] ?? ''));
         $cuentaDest     = trim($r['dest_cuenta'] ?? '');
+        $emailDest      = trim($r['dest_email'] ?? '');
+        $documentoDest  = trim($r['dest_documento'] ?? '');
+        $tipoDocumentoDest = mb_strtoupper(trim($r['dest_tipo_documento'] ?? ''));
+        $requiereCuenta = (int) ($r['forma_pago_requiere_cuenta'] ?? 0) === 1;
 
         $destRows = "<tr><td class='lb'>NOMBRE</td><td>{$destinatario}</td></tr>";
         if ($destCelular)   $destRows .= "<tr><td class='lb'>TELEFONO</td><td>{$destCelular}</td></tr>";
         if ($destDomicilio) $destRows .= "<tr><td class='lb'>DIRECCION</td><td>{$destDomicilio}</td></tr>";
         if ($formaPagoChile) $destRows .= "<tr><td class='lb'>FORMA DE PAGO</td><td>{$formaPagoChile}</td></tr>";
-        if ($bancoChile)     $destRows .= "<tr><td class='lb'>BANCO</td><td>{$bancoChile}</td></tr>";
-        if ($cuentaDest)     $destRows .= "<tr><td class='lb'>NRO. CUENTA</td><td>{$cuentaDest}</td></tr>";
+        if ($requiereCuenta) {
+            if ($bancoChile) $destRows .= "<tr><td class='lb'>BANCO</td><td>{$bancoChile}</td></tr>";
+            if ($cuentaDest) $destRows .= "<tr><td class='lb'>NCB</td><td>{$cuentaDest}</td></tr>";
+            if ($emailDest)  $destRows .= "<tr><td class='lb'>CORREO</td><td>{$emailDest}</td></tr>";
+            if ($documentoDest) {
+                $etiquetaDoc = $tipoDocumentoDest ? "DOCUMENTO [{$tipoDocumentoDest}]" : 'DOCUMENTO';
+                $destRows .= "<tr><td class='lb'>{$etiquetaDoc}</td><td>{$documentoDest}</td></tr>";
+            }
+        }
 
         $codigo = $r['codigo'];
 
@@ -2189,8 +2213,13 @@ class CajeroRemesaService
   .section-hdr { text-align: center; font-weight: bold; font-size: 11px; border-bottom: 1px solid #000; margin: 4px 0 1px; padding-bottom: 1px; }
   .center-name { text-align: center; font-weight: bold; margin: 1px 0; font-size: 11px; }
   .t { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: 11px; }
-  .t td { padding: 1px 0; vertical-align: top; word-wrap: break-word; }
-  .t .lb { font-weight: bold; text-align: left; width: 50%; white-space: nowrap; }
+  .t td { padding: 1px 0; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
+  /* Las etiquetas financieras deben permanecer en una sola línea. 55% deja
+     espacio suficiente para "POR ENTREGAR [BOB]" y "EQUIVALENTE [USD]*";
+     los datos extensos se ajustan únicamente en la segunda columna. */
+  .t td:first-child { width: 55%; padding-right: 1mm; }
+  .t td:last-child { width: 45%; }
+  .t .lb { font-weight: bold; text-align: left; width: 55%; white-space: nowrap; }
   .t .vr { text-align: right; }
   .t4 { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 2px; }
   .t4 td { padding: 1px 0; vertical-align: top; }
@@ -3404,7 +3433,7 @@ HTML;
                 UPDATE destinatario SET
                     nombres = :nom, ape_pat = :ap, ape_mat = :am,
                     domicilio = :dom, tel_dom = :td, tel_trab = :tt,
-                    celular = :cel, cuenta = :cuenta,
+                    celular = :cel, email = :email, cuenta = :cuenta,
                     id_banco_chile = :banco_chile,
                     fec_mod_destinatario = :fecha
                 WHERE id_destinatario = :id
@@ -3416,6 +3445,7 @@ HTML;
                 ':td'    => $d['tel_dom'] ?? '',
                 ':tt'    => $d['tel_trab'] ?? '',
                 ':cel'   => $d['celular'] ?? '',
+                ':email' => trim($d['email'] ?? ''),
                 ':cuenta' => mb_strtoupper(trim($d['cuenta'] ?? '')),
                 ':banco_chile' => isset($d['id_banco_chile']) ? (int) $d['id_banco_chile'] : null,
                 ':fecha' => $fecha,
@@ -3429,14 +3459,14 @@ HTML;
                 id_tipo_doc_identidad, num_doc_identidad, id_expedicion,
                 nombres, ape_pat, ape_mat,
                 id_tipo_doc_identidad_d, num_doc_identidad_d, id_expedicion_d,
-                domicilio, tel_dom, tel_trab, celular, cuenta,
+                domicilio, tel_dom, tel_trab, celular, email, cuenta,
                 id_banco_chile,
                 fec_crea_destinatario, fec_mod_destinatario
             ) VALUES (
                 :tipo_rem, :doc_rem, :exp_rem,
                 :nom, :ap, :am,
                 :tipo_d, :doc_d, :exp_d,
-                :dom, :td, :tt, :cel, :cuenta,
+                :dom, :td, :tt, :cel, :email, :cuenta,
                 :banco_chile,
                 :fecha, NULL
             )
@@ -3454,6 +3484,7 @@ HTML;
             ':td'       => $d['tel_dom'] ?? '',
             ':tt'       => $d['tel_trab'] ?? '',
             ':cel'      => $d['celular'] ?? '',
+            ':email'    => trim($d['email'] ?? ''),
             ':cuenta'   => mb_strtoupper(trim($d['cuenta'] ?? '')),
             ':banco_chile' => isset($d['id_banco_chile']) ? (int) $d['id_banco_chile'] : null,
             ':fecha'    => $fecha,

@@ -385,6 +385,8 @@ class CajeroGiroService
 
         $monRec = (int) $operacion['mon_rec'];
         $monEnt = (int) ($operacion['mon_ent'] ?? $monRec);
+        $monAbr = DB::scalar("SELECT abreviatura FROM moneda WHERE id_moneda = :m", [':m' => $monRec]) ?: '';
+        $monEntAbr = DB::scalar("SELECT abreviatura FROM moneda WHERE id_moneda = :m", [':m' => $monEnt]) ?: '';
         $monto = (float) $operacion['monto'];
         $requierePcc08 = $this->verificarUifGiro(
             $monRec,
@@ -484,8 +486,6 @@ class CajeroGiroService
         ", [':usr' => $codUsuario, ':ag' => $idAgencia, ':mon' => $monRec]);
 
         if (!$cajaRecibe) {
-            $monAbr = DB::scalar("SELECT abreviatura FROM moneda WHERE id_moneda = :m", [':m' => $monRec]);
-            $monEntAbr = DB::scalar("SELECT abreviatura FROM moneda WHERE id_moneda = :m", [':m' => $monEnt]);
             return ['success' => false, 'message' => "No tiene caja asignada para la moneda {$monAbr}."];
         }
 
@@ -498,7 +498,7 @@ class CajeroGiroService
 
         return DB::transaction(function () use (
             $codUsuario, $loginUsuario, $idAgencia, $idAgenciaDestino, $cliente, $destinatario, $operacion,
-            $monRec, $monEnt, $monto, $tipoCambio, $totalCambio, $pagoComision,
+            $monRec, $monEnt, $monAbr, $monEntAbr, $monto, $tipoCambio, $totalCambio, $pagoComision,
             $comision, $comisionBob, $total, $totalBob, $itf, $itfBob,
             $cajaRecibe, $fecRegOpe, $ip, $uuid, $codAgencia, $agenciaDesc, $agenciaDestinoDesc,
             $origen, $destino_pcc, $dineroSi, $selectPer, $nombresDd, $docNitDd,
@@ -594,24 +594,22 @@ class CajeroGiroService
                     codigo, id_operacion, id_tipo_doc_identidad, num_doc_identidad, id_expedicion,
                     id_destinatario, id_agencia_origen, id_agencia_destino, pago_comision,
                     mon_rec, monto, mon_ent, tipo_cambio, total_cambio,
-                    comision, itf, total, comision_bob, total_bob, itf_bob,
+                    comision, itf, total, comision_bob, total_bob,
                     fec_crea_giro, fec_mod_giro, facturado, cod_usuario, estado,
                     origen, destino, correlativo_agencia, correlativo_destino,
                     dinero_si, dinero_no, select_per, nombres_dd, doc_nit_dd, act_eco_dd,
                     domicilio_dd, id_departamento, id_ciudad_pcc, telefono_dd, zona_dd,
-                    impresion_pcc08, usuario_financiero_id, persona_factura_id, cuenta_bancaria,
-                    id_cuenta_bancaria_giro
+                    impresion_pcc08, usuario_financiero_id, persona_factura_id, cuenta_bancaria
                 ) VALUES (
                     :codigo, :op, :tipo_doc, :doc, :exp,
                     :id_dest, :ag_orig, :ag_dest, :pago_com,
                     :mon_rec, :monto, :mon_ent, :tc, :total_cambio,
-                    :comision, :itf, :total, :comision_bob, :total_bob, :itf_bob,
+                    :comision, :itf, :total, :comision_bob, :total_bob,
                     :fecha, NULL, 0, :usr, 0,
                     :origen, :destino, :corr_ag, :corr_dest,
                     :dinero_si, :dinero_no, :select_per, :nombres_dd, :doc_nit_dd, :act_eco_dd,
                     :domicilio_dd, :id_dpto, :id_ciudad_pcc, :telefono_dd, :zona_dd,
-                    :imp_pcc08, :uf_id, :persona_factura, :cuenta_bancaria,
-                    :id_cuenta_bancaria_giro
+                    :imp_pcc08, :uf_id, :persona_factura, :cuenta_bancaria
                 )
             ", [
                 ':codigo'      => $codigo,
@@ -633,7 +631,6 @@ class CajeroGiroService
                 ':total'       => $total,
                 ':comision_bob' => $comisionBob,
                 ':total_bob'   => $totalBob,
-                ':itf_bob'     => $itfBob,
                 ':fecha'       => $fecRegOpe,
                 ':usr'         => $codUsuario,
                 ':origen'      => $origen,
@@ -655,7 +652,6 @@ class CajeroGiroService
                 ':uf_id'       => $idUsuarioFinanciero,
                 ':persona_factura' => $personaFacturaId,
                 ':cuenta_bancaria' => $cuentaBancaria,
-                ':id_cuenta_bancaria_giro' => $idCuentaBancariaGiro,
             ]);
 
             $idGiro = DB::lastInsertId();
@@ -1085,6 +1081,7 @@ class CajeroGiroService
                 ':exp'         => $expDocD ?: (int) $giro['id_expedicion'],
                 ':comision_bob' => (float) $giro['comision_bob'],
             ]);
+            $idPago = (int) DB::lastInsertId();
 
             // UPDATE giro estado
             DB::execute("UPDATE giro SET estado = 1, fec_mod_giro = :fecha WHERE id_giro = :id",
@@ -1142,6 +1139,7 @@ class CajeroGiroService
                 'message' => 'Giro pagado correctamente.',
                 'data'    => [
                     'id_giro' => $idGiro,
+                    'id_pago'  => $idPago,
                     'codigo'  => $codigo,
                     'monto'   => $monto,
                     'moneda'  => DB::scalar("SELECT abreviatura FROM moneda WHERE id_moneda = :m", [':m' => $monRec]),
@@ -1507,6 +1505,88 @@ class CajeroGiroService
             LEFT JOIN agencia ad ON ad.id_agencia = g.id_agencia_destino
             WHERE g.id_giro = :id
         ", [':id' => $idGiro]);
+    }
+
+    /** PDF privado del comprobante de envío de un giro nacional. */
+    public function comprobantePdf(int $idGiro): array
+    {
+        $giro = $this->obtenerComprobante($idGiro);
+        if (!$giro) {
+            abort(404, 'Giro no encontrado.');
+        }
+
+        return $this->renderGiroPdf($giro, 'COMPROBANTE DE ENVÍO DE GIRO NACIONAL', "giro_nacional_{$giro['codigo']}.pdf", 'ENVÍO REGISTRADO');
+    }
+
+    /** PDF privado del comprobante de pago de un giro nacional. */
+    public function comprobantePagoPdf(int $idPago): array
+    {
+        $pago = DB::selectOne("
+            SELECT p.*, g.id_giro, g.codigo AS giro_codigo, g.monto AS giro_monto,
+                   g.fec_crea_giro, g.id_agencia_origen, g.id_agencia_destino,
+                   uf.nombres, uf.ape_pat, uf.ape_mat,
+                   d.nombres AS dest_nombres, d.ape_pat AS dest_ape_pat, d.ape_mat AS dest_ape_mat,
+                   m.abreviatura AS moneda, ao.descripcion AS agencia_origen,
+                   ad.descripcion AS agencia_destino
+            FROM pago p
+            JOIN giro g ON g.codigo = p.codigo AND p.id_operacion = :operacion
+            JOIN usuario_financiero uf ON uf.id = g.usuario_financiero_id
+            JOIN destinatario d ON d.id_destinatario = g.id_destinatario
+            JOIN moneda m ON m.id_moneda = p.mon_rec
+            JOIN agencia ao ON ao.id_agencia = g.id_agencia_origen
+            LEFT JOIN agencia ad ON ad.id_agencia = g.id_agencia_destino
+            WHERE p.id_pago = :id
+            LIMIT 1
+        ", [':operacion' => self::ID_OPERACION_GIRO, ':id' => $idPago]);
+
+        if (!$pago) {
+            abort(404, 'Pago de giro no encontrado.');
+        }
+
+        $pago['codigo'] = $pago['giro_codigo'];
+        $pago['monto'] = $pago['giro_monto'];
+        $pago['fec_crea_giro'] = $pago['fec_crea_pago'];
+        return $this->renderGiroPdf($pago, 'COMPROBANTE DE PAGO DE GIRO NACIONAL', "pago_giro_nacional_{$pago['codigo']}.pdf", 'PAGO REALIZADO');
+    }
+
+    private function renderGiroPdf(array $data, string $title, string $filename, string $status): array
+    {
+        $escape = function ($value) {
+            return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES, 'UTF-8');
+        };
+        $money = function ($value) {
+            return number_format((float) ($value ?? 0), 2, '.', ',');
+        };
+        $sender = trim(($data['nombres'] ?? '') . ' ' . ($data['ape_pat'] ?? '') . ' ' . ($data['ape_mat'] ?? ''));
+        $recipient = trim(($data['dest_nombres'] ?? '') . ' ' . ($data['dest_ape_pat'] ?? '') . ' ' . ($data['dest_ape_mat'] ?? ''));
+        $date = (string) ($data['fec_crea_giro'] ?? '');
+        $formattedDate = $date ? date('d/m/Y H:i', strtotime($date)) : '';
+        $codigo = $escape($data['codigo'] ?? '');
+        $status = $escape($status);
+
+        $html = "<!doctype html><html><head><meta charset='utf-8'><style>
+            @page { margin: 8mm; } body { font-family: DejaVu Sans, sans-serif; font-size: 10px; color: #17212b; }
+            .head { text-align:center; border-bottom:2px solid #ef7d00; padding-bottom:8px; } h1 { font-size:14px; margin:0; color:#ef7d00; } .brand { font-weight:bold; margin-top:4px; }
+            .status { text-align:center; background:#e9f8ef; color:#16733a; padding:6px; margin:10px 0; font-weight:bold; } table { width:100%; border-collapse:collapse; } td { padding:5px 3px; border-bottom:1px solid #e7e7e7; } td:first-child { color:#64748b; width:43%; } td:last-child { text-align:right; font-weight:bold; }
+            .footer { margin-top:16px; text-align:center; font-size:8px; color:#64748b; } .code { font-size:16px; color:#ef7d00; font-weight:bold; }
+        </style></head><body><div class='head'><h1>{$title}</h1><div class='brand'>GAMBARTE BOLIVIA · Giros y Remesas de Dinero</div><div class='code'>CÓDIGO #{$codigo}</div></div>
+        <div class='status'>{$status}</div><table>
+          <tr><td>Fecha</td><td>" . $escape($formattedDate) . "</td></tr>
+          <tr><td>Remitente</td><td>" . $escape(mb_strtoupper($sender)) . "</td></tr>
+          <tr><td>Beneficiario</td><td>" . $escape(mb_strtoupper($recipient)) . "</td></tr>
+          <tr><td>Agencia de origen</td><td>" . $escape($data['agencia_origen'] ?? '') . "</td></tr>
+          <tr><td>Agencia de destino</td><td>" . $escape($data['agencia_destino'] ?? '') . "</td></tr>
+          <tr><td>Monto</td><td>" . $money($data['monto'] ?? 0) . " " . $escape($data['moneda'] ?? 'BOB') . "</td></tr>
+        </table><div class='footer'>Documento generado electrónicamente · Conserve este comprobante para futuras consultas.</div></body></html>";
+
+        $options = new \Dompdf\Options();
+        $options->set('isRemoteEnabled', false);
+        $options->set('defaultFont', 'DejaVu Sans');
+        $pdf = new \Dompdf\Dompdf($options);
+        $pdf->loadHtml($html, 'UTF-8');
+        $pdf->setPaper([0, 0, 226.77, 600], 'portrait');
+        $pdf->render();
+        return ['binary' => $pdf->output(), 'filename' => $filename];
     }
 
     // ─── Asiento contable giro ──────────────────────────────────────────
