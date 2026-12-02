@@ -419,6 +419,73 @@ class PosAdminService
         return $result;
     }
 
+    /**
+     * Cajas que cerraron conciliadas, incluyendo las que no tienen diferencia.
+     * Las diferencias se mantienen por caja y moneda para que el consumidor pueda
+     * agruparlas por agencia/cajero sin inferir datos financieros.
+     */
+    public function cierresCaja(string $fecha, ?int $agencia = null, float $holgura = 1): array
+    {
+        $params = [':fecha' => $fecha, ':fecha_conciliacion' => $fecha];
+        $agWhere = '';
+        if ($agencia) {
+            $agWhere = 'AND c.id_agencia = :id_agencia';
+            $params[':id_agencia'] = $agencia;
+        }
+
+        $rows = RawConnection::select("
+            SELECT v.id_caja, v.fecha, ROUND(SUM(v.saldo), 2) AS diferencia,
+                   c.num_caja, ag.descripcion AS agencia, ag.abreviatura AS agencia_abr,
+                   m.abreviatura AS moneda,
+                   TRIM(CONCAT_WS(' ', t.nom_trab, t.ape_pat_trab, t.ape_mat_trab)) AS cajero,
+                   u.login_usu, fc.estado AS estado_falla, fc.glosa
+              FROM v_reporte_operacion_diaria v
+              JOIN caja c ON c.id_caja = v.id_caja
+              JOIN agencia ag ON ag.id_agencia = c.id_agencia
+              JOIN moneda m ON m.id_moneda = c.id_moneda
+              JOIN usuario u ON u.cod_usuario = c.cod_usuario
+         LEFT JOIN trabajador t ON t.cod_trab = u.cod_trab
+         LEFT JOIN falla_caja fc ON fc.id_caja = v.id_caja AND fc.fecha = v.fecha
+             WHERE v.fecha = :fecha
+               AND v.fecha IN (
+                    SELECT DISTINCT v2.fecha FROM v_reporte_operacion_diaria v2
+                     WHERE v2.fecha = :fecha_conciliacion
+                       AND v2.conciliacion COLLATE utf8mb4_general_ci = 'C'
+                       AND v2.id_caja = v.id_caja
+               )
+               $agWhere
+          GROUP BY v.id_caja, v.fecha
+          ORDER BY ag.descripcion, cajero, c.num_caja
+        ", $params);
+
+        return array_map(function (array $row) use ($holgura) {
+            $diferencia = (float) $row['diferencia'];
+            return [
+                'idCaja' => (int) $row['id_caja'], 'numCaja' => (int) $row['num_caja'],
+                'fecha' => $row['fecha'], 'agencia' => $row['agencia'], 'agenciaAbr' => $row['agencia_abr'],
+                'cajero' => $row['cajero'], 'login' => $row['login_usu'], 'moneda' => $row['moneda'],
+                'diferencia' => round($diferencia, 2),
+                'tipo' => $diferencia > 0 ? 'faltante' : ($diferencia < 0 ? 'sobrante' : 'sin_diferencia'),
+                'conciliado' => abs($diferencia) <= $holgura,
+                'estadoFalla' => $row['estado_falla'], 'glosa' => $row['glosa'],
+            ];
+        }, $rows);
+    }
+
+    public function cajasSinCerrar(string $fecha): array
+    {
+        $inicio = $fecha . ' 00:00:00';
+        $fin = date('Y-m-d 00:00:00', strtotime($fecha . ' +1 day'));
+        return RawConnection::select("SELECT DISTINCT c.id_caja, c.num_caja, ag.descripcion AS agencia, ag.abreviatura AS agencia_abr,
+                m.abreviatura AS moneda, TRIM(CONCAT_WS(' ', t.nom_trab, t.ape_pat_trab, t.ape_mat_trab)) AS cajero, u.login_usu
+            FROM saldo_caja a JOIN caja c ON c.id_caja = a.id_caja JOIN agencia ag ON ag.id_agencia = c.id_agencia
+            JOIN moneda m ON m.id_moneda = c.id_moneda JOIN usuario u ON u.cod_usuario = c.cod_usuario
+            LEFT JOIN trabajador t ON t.cod_trab = u.cod_trab
+            WHERE a.conciliacion = 'A' AND a.fec_crea_saldo >= :inicio AND a.fec_crea_saldo < :fin
+              AND NOT EXISTS (SELECT 1 FROM saldo_caja x WHERE x.id_caja = a.id_caja AND x.conciliacion = 'C' AND x.fec_crea_saldo >= :cierre_inicio AND x.fec_crea_saldo < :cierre_fin)",
+            [':inicio' => $inicio, ':fin' => $fin, ':cierre_inicio' => $inicio, ':cierre_fin' => $fin]);
+    }
+
     public function ratificarFalla(int $idCaja, string $fecha, float $diferencia): array
     {
         $exists = RawConnection::selectOne(
