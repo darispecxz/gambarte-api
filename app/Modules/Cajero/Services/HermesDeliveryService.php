@@ -48,7 +48,8 @@ class HermesDeliveryService
             'documentId' => (string) $id,
             'filename' => $this->safeFilename((string) ($input['filename'] ?? 'comprobante.pdf')),
             'idempotencyKey' => (string) $input['idempotency_key'],
-            'templateVariables' => (array) ($input['template_variables'] ?? []),
+            // An empty PHP array serializes as JSON []; HermesHub expects a JSON object.
+            'templateVariables' => (object) ($input['template_variables'] ?? []),
         ];
 
         try {
