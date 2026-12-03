@@ -1381,6 +1381,9 @@ class CajeroGiroService
                        g.comision, g.comision_bob, g.itf, g.total, g.total_bob,
                        g.fec_crea_giro, g.estado, g.correlativo_agencia, g.mon_rec,
                        g.id_agencia_origen, g.id_agencia_destino, g.cuenta_bancaria,
+                       g.impresion_pcc08, g.usuario_financiero_id,
+                       (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
+                         WHERE ufc.usuario_financiero_id = g.usuario_financiero_id) AS tiene_complemento,
                        m.abreviatura AS moneda,
                        CONCAT(uf.nombres, ' ', uf.ape_pat, ' ', COALESCE(uf.ape_mat, '')) AS remitente,
                        CONCAT(d.nombres, ' ', d.ape_pat, ' ', COALESCE(d.ape_mat, '')) AS destinatario,
@@ -1421,6 +1424,10 @@ class CajeroGiroService
             'formaPagoDesc'    => (int) ($r['cuenta_bancaria'] ?? 0) === 1 ? 'Depósito' : 'Efectivo',
             'bancoCuenta'      => $r['banco_cuenta'] ?? null,
             'bancoNombre'      => $r['banco_nombre'] ?? null,
+            // Disponibilidad de documentos regulatorios para el panel de detalle.
+            'impresionPcc08'      => $r['impresion_pcc08'] ?? 'N',
+            'usuarioFinancieroId' => (int) ($r['usuario_financiero_id'] ?? 0),
+            'tieneComplemento'    => (int) ($r['tiene_complemento'] ?? 0),
         ], $rows);
     }
 
@@ -1494,6 +1501,16 @@ class CajeroGiroService
             ':exp_con' => mb_strtoupper(trim($c['c_experiencia_trabajo_conyugue'] ?? '')),
             ':fecha' => $fecha,
         ]);
+
+        // Al capturar/actualizar la Debida Diligencia (complemento) se deben
+        // (re)generar los documentos regulatorios del cliente, igual que para un
+        // usuario nuevo y como el legacy (mostrarFormularioComplemento == 'S').
+        DB::execute(
+            "UPDATE usuario_financiero
+                SET imprimir_formulario = 'S', imprimir_resultado_control = 'S'
+              WHERE id = :id",
+            [':id' => $idUsuarioFinanciero]
+        );
     }
 
     // ─── Comprobante ────────────────────────────────────────────────────

@@ -2093,6 +2093,18 @@ class CajeroCambioService
             ':exp_con'       => mb_strtoupper(trim($c['c_experiencia_trabajo_conyugue'] ?? '')),
             ':fecha'         => $fecha,
         ]);
+
+        // Al capturar/actualizar la Debida Diligencia (complemento) se deben
+        // (re)generar los documentos regulatorios del cliente, igual que para un
+        // usuario nuevo y como el legacy (mostrarFormularioComplemento == 'S').
+        // Sin esto, un usuario recurrente que rehace la DD no obtiene el botón
+        // del Formulario Complemento ni del Resultado de Control.
+        DB::execute(
+            "UPDATE usuario_financiero
+                SET imprimir_formulario = 'S', imprimir_resultado_control = 'S'
+              WHERE id = :id",
+            [':id' => $idUsuarioFinanciero]
+        );
     }
 
     // ─── PDF Factura Cambio ──────────────────────────────────────────

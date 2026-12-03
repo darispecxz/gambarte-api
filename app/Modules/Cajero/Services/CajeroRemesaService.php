@@ -1296,6 +1296,16 @@ class CajeroRemesaService
             ':exp_con' => mb_strtoupper(trim($c['c_experiencia_trabajo_conyugue'] ?? '')),
             ':fecha' => $fecha,
         ]);
+
+        // Al capturar/actualizar la Debida Diligencia (complemento) se deben
+        // (re)generar los documentos regulatorios del cliente, igual que para un
+        // usuario nuevo y como el legacy (mostrarFormularioComplemento == 'S').
+        DB::execute(
+            "UPDATE usuario_financiero
+                SET imprimir_formulario = 'S', imprimir_resultado_control = 'S'
+              WHERE id = :id",
+            [':id' => $idUsuarioFinanciero]
+        );
     }
 
     // ─── Registro de remesa ───────────────────────────────────────────
@@ -1897,6 +1907,8 @@ class CajeroRemesaService
             SELECT r.*,
                 uf.nombres, uf.ape_pat, uf.ape_mat,
                 uf.imprimir_formulario, uf.imprimir_resultado_control,
+                (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
+                  WHERE ufc.usuario_financiero_id = r.usuario_financiero_id) AS tiene_complemento,
                 d.nombres AS dest_nombres, d.ape_pat AS dest_ape_pat, d.ape_mat AS dest_ape_mat,
                 d.cuenta AS dest_cuenta, d.id_banco_chile AS dest_id_banco,
                 m_rec.abreviatura AS moneda_recibida,
