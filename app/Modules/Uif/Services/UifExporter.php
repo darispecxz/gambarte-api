@@ -350,8 +350,9 @@ class UifExporter
         $html .= '</tr></table></td>';
         $html .= '</tr></table></td></tr></table>';
 
-        $html .= '<table cellspacing="0" width="100%" style="table-layout: fixed;margin: 0 auto; ' . $brd . '">';
-        $html .= '<col width="12%"><col width="33%"><col width="55%">';
+        // Layout automático: cada columna se ajusta al ancho de su contenido
+        // (número y etiqueta llevan nowrap), sin dejar huecos entre columnas.
+        $html .= '<table cellspacing="0" width="100%" style="margin: 0 auto; ' . $brd . '">';
 
         $html .= '<tr style="text-align: center; ' . $hdr . '"><th colspan="3" style="text-align: center; ' . $brd . ' color: white;"><h3 style="text-align: center;">FORMULARIO - REGISTRO/ACTUALIZACION DE DATOS CLIENTE/USUARIO EXTERNO PERSONA NATURAL</h3></th></tr>';
         $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS PERSONALES: </h3></th></tr>';
