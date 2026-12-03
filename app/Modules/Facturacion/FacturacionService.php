@@ -351,11 +351,20 @@ class FacturacionService
             WHERE estado = 'A' AND id_agencia = :ag AND cf = 0 AND LENGTH(llave) > 0
         ", [':ag' => $idAgencia]);
 
-        // 17. Marcar cambio como facturado
-        DB::execute(
-            "UPDATE cambio SET facturado = 1 WHERE id_cambio = :id",
-            [':id' => $idCambio]
-        );
+        // 17. Marcar la operación como facturada en su tabla correcta.
+        //     Este método se reutiliza para cambio (op 1/2), giro (op 3) y
+        //     remesa (op 4/16): $idCambio es el id de la transacción de esa
+        //     operación. Antes marcaba siempre `cambio`, por lo que las
+        //     remesas/giros quedaban con facturado=0 y la vista v_pcc08 los
+        //     excluía (PCC-08 daba 404).
+        if ($idOperacion === 3) {
+            $tablaFacturado = 'UPDATE giro SET facturado = 1 WHERE id_giro = :id';
+        } elseif ($idOperacion === 4 || $idOperacion === 16) {
+            $tablaFacturado = 'UPDATE remesa SET facturado = 1 WHERE id_remesa = :id';
+        } else {
+            $tablaFacturado = 'UPDATE cambio SET facturado = 1 WHERE id_cambio = :id';
+        }
+        DB::execute($tablaFacturado, [':id' => $idCambio]);
 
         return [
             'cuf'            => $cuf,
