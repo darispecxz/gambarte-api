@@ -1529,6 +1529,11 @@ class CajeroRemesaService
             if ($complemento) {
                 $this->registrarComplemento($idUsuarioFinanciero, $complemento, $fecRegOpe);
             }
+            $generoComplemento = !empty($complemento) && (bool) DB::scalar(
+                "SELECT COUNT(*) FROM usuario_financiero_complemento
+                  WHERE usuario_financiero_id = :id AND fecha_registro = :fecha",
+                [':id' => $idUsuarioFinanciero, ':fecha' => $fecRegOpe]
+            );
 
             // 2. Upsert destinatario
             $idDestinatario = $this->upsertDestinatario($cliente, $destinatario, $fecRegOpe);
@@ -1877,12 +1882,6 @@ class CajeroRemesaService
                 $facturaData
             );
 
-            $ufFlags = DB::selectOne(
-                "SELECT imprimir_formulario, imprimir_resultado_control
-                   FROM usuario_financiero WHERE id = :id",
-                [':id' => $idUsuarioFinanciero]
-            ) ?? [];
-
             return [
                 'success' => true,
                 'message' => 'Remesa registrada correctamente.',
@@ -1892,8 +1891,8 @@ class CajeroRemesaService
                     'correlativo'       => $correlativo,
                     'id_operacion'      => $idOperacion,
                     'impresion_pcc08'            => $impresionPcc08,
-                    'imprimir_formulario'        => $ufFlags['imprimir_formulario'] ?? 'N',
-                    'imprimir_resultado_control' => $ufFlags['imprimir_resultado_control'] ?? 'N',
+                    'imprimir_formulario'        => $generoComplemento ? 'S' : 'N',
+                    'imprimir_resultado_control' => $generoComplemento ? 'S' : 'N',
                     'moneda_enviada'    => $monEntAbr,
                     'moneda_enviada_abr' => $monEntAbr,
                     'moneda_recibida_abr' => $monRecAbr,

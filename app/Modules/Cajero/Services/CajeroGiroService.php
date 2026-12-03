@@ -512,6 +512,11 @@ class CajeroGiroService
             if ($complemento) {
                 $this->registrarComplemento($idUsuarioFinanciero, $complemento, $fecRegOpe);
             }
+            $generoComplemento = !empty($complemento) && (bool) DB::scalar(
+                "SELECT COUNT(*) FROM usuario_financiero_complemento
+                  WHERE usuario_financiero_id = :id AND fecha_registro = :fecha",
+                [':id' => $idUsuarioFinanciero, ':fecha' => $fecRegOpe]
+            );
 
             // 2. Upsert destinatario
             $idDestinatario = $this->upsertDestinatarioGiro($cliente, $destinatario, $fecRegOpe);
@@ -873,12 +878,6 @@ class CajeroGiroService
                 ($destinatario['ape_mat'] ?? '')
             ));
 
-            $ufFlags = DB::selectOne(
-                "SELECT imprimir_formulario, imprimir_resultado_control
-                   FROM usuario_financiero WHERE id = :id",
-                [':id' => $idUsuarioFinanciero]
-            ) ?? [];
-
             return [
                 'success' => true,
                 'message' => 'Giro registrado correctamente.',
@@ -886,8 +885,8 @@ class CajeroGiroService
                     'id_giro'              => (int) $idGiro,
                     'id_operacion'         => self::ID_OPERACION_GIRO,
                     'impresion_pcc08'            => $impresionPcc08,
-                    'imprimir_formulario'        => $ufFlags['imprimir_formulario'] ?? 'N',
-                    'imprimir_resultado_control' => $ufFlags['imprimir_resultado_control'] ?? 'N',
+                    'imprimir_formulario'        => $generoComplemento ? 'S' : 'N',
+                    'imprimir_resultado_control' => $generoComplemento ? 'S' : 'N',
                     'codigo'               => $codigo,
                     'correlativo_agencia'  => $correlativoAgencia,
                     'correlativo_destino'  => $correlativoDestino,
