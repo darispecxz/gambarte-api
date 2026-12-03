@@ -329,12 +329,14 @@ class UifExporter
         $hdr = 'text-align: left; border: 1px solid black; border-collapse: collapse; background-color: chocolate; color: white;';
 
         $html  = '<div>';
-        $html .= '<table align="center" border="0" cellpadding="2" cellspacing="2" width="100%"><tr>';
-        $html .= '<td align="left" colspan="2" width="25%"><img src="' . $logoImg . '" width="160" /></td>';
-        $html .= '</tr>';
-        $html .= '<tr>';
-        $html .= '<td align="right" style="text-align: right;"><h3>ELABORADO EN FECHA</h3></td>';
-        $html .= '<td align="right"><table style="' . $brd . '">';
+        // Cabecera: logo alineado a la izquierda y la tabla "ELABORADO EN FECHA"
+        // alineada a la derecha.
+        $html .= '<table border="0" cellpadding="2" cellspacing="0" width="100%"><tr>';
+        $html .= '<td align="left" valign="middle" width="35%" style="text-align: left;"><img src="' . $logoImg . '" width="160" /></td>';
+        $html .= '<td align="right" valign="middle" width="65%" style="text-align: right;">';
+        $html .= '<table align="right" border="0" cellpadding="0" cellspacing="0"><tr>';
+        $html .= '<td valign="middle" style="text-align: right; padding-right: 8px;"><h3 style="margin:0;">ELABORADO EN FECHA</h3></td>';
+        $html .= '<td valign="middle"><table style="' . $brd . '">';
         $html .= '<tr style="' . $brd . ' background-color: chocolate;">';
         $html .= '<th style="' . $brd . ' color: white;">Lugar/Agencia</th>';
         $html .= '<th style="' . $brd . ' color: white;">D&iacute;a</th>';
@@ -345,6 +347,7 @@ class UifExporter
         $html .= '<td style="' . $brd . '">' . $e($dia) . '</td>';
         $html .= '<td style="' . $brd . '">' . $e($mes) . '</td>';
         $html .= '<td style="' . $brd . '">' . $e($anyo) . '</td>';
+        $html .= '</tr></table></td>';
         $html .= '</tr></table></td></tr></table>';
 
         $html .= '<table cellspacing="0" width="100%" style="table-layout: fixed;margin: 0 auto; ' . $brd . '">';
@@ -353,7 +356,7 @@ class UifExporter
         $html .= '<tr style="text-align: center; ' . $hdr . '"><th colspan="3" style="text-align: center; ' . $brd . ' color: white;"><h3 style="text-align: center;">FORMULARIO - REGISTRO/ACTUALIZACION DE DATOS CLIENTE/USUARIO EXTERNO PERSONA NATURAL</h3></th></tr>';
         $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS PERSONALES: </h3></th></tr>';
 
-        $row = fn($num, $label, $val) => '<tr style="' . $brd . '"><td align="left">' . $num . '.- </td><td align="left"><b>' . $label . '</b></td><td align="left">' . $e($val) . '</td></tr>';
+        $row = fn($num, $label, $val) => '<tr style="' . $brd . '"><td align="left" style="text-align: left;">' . $num . '.- </td><td align="left" nowrap style="text-align: left;"><b>' . $label . '</b></td><td align="left" style="text-align: left;">' . $e($val) . '</td></tr>';
 
         $html .= $row('1', 'NOMBRES Y APELLIDOS', $nombreCompleto);
         $html .= $row('2', 'FECHA DE NACIMIENTO', $fechaNac);
@@ -387,11 +390,11 @@ class UifExporter
             $html .= $row('23', 'REFERENCIAS BANCARIAS', $comp['c_referencias_bancarias'] ?? '');
 
             $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS PEP: </h3></th></tr>';
-            $html .= '<tr style="' . $brd . '"><td align="left">24.- </td><td align="left"><b>PEP</b></td>';
-            $html .= '<td align="left" style="' . $brd . '">Resultado Match Listas S/N <br><hr style="border: none; border-top: 5px solid black;">' . $e($respuestaPep) . '</td></tr>';
+            $html .= '<tr style="' . $brd . '"><td align="left" style="text-align: left;">24.- </td><td align="left" style="text-align: left;"><b>PEP</b></td>';
+            $html .= '<td align="left" style="text-align: left; ' . $brd . '">Resultado Match Listas S/N <br><hr style="border: none; border-top: 5px solid black;">' . $e($respuestaPep) . '</td></tr>';
 
             $html .= '<tr style="text-align: center;"><th colspan="3" style="text-align: center;"><h3 style="text-align: left;">&iquest;FUE FUNCIONARIO DE UNA INSTITUCION P&Uacute;BLICA DEPENDIENTE DEL ESTADO? </h3></th></tr>';
-            $html .= '<tr style="' . $brd . '"><td align="left">25.- </td><td align="left"><b>' . $e($fueFuncionario) . '</b></td><td align="left"><b>EN CASO DE SER AFIRMATIVA SU RESPUESTA INDIQUE LAS SIGUIENTES OPCIONES</b></td></tr>';
+            $html .= '<tr style="' . $brd . '"><td align="left" style="text-align: left;">25.- </td><td align="left" style="text-align: left;"><b>' . $e($fueFuncionario) . '</b></td><td align="left" style="text-align: left;"><b>EN CASO DE SER AFIRMATIVA SU RESPUESTA INDIQUE LAS SIGUIENTES OPCIONES</b></td></tr>';
             $html .= $row('26', 'ENTIDAD EN LA QUE TRABAJ&Oacute;', $comp['c_entidad_trabajo_anterior'] ?? '');
             $html .= $row('27', 'DESDE Y HASTA QUE FECHA', trim($fechaIniAnt . ' - ' . $fechaFinAnt));
             $html .= $row('28', 'CARGO QUE OCUP&Oacute;', $cargoAnterior);
@@ -459,7 +462,8 @@ class UifExporter
         $html .= '</table>';
 
         $html .= '<table align="center" border="0" cellpadding="1" cellspacing="30" width="100%">';
-        $html .= '<tr><td align="center" valign="top" style="height:40px;">&nbsp;</td></tr><tr>';
+        // Más espacio en blanco sobre la línea de firma para poder firmar.
+        $html .= '<tr><td align="center" valign="top" style="height:120px;">&nbsp;</td></tr><tr>';
         $html .= '<td></td>';
         $html .= '<td align="center" valign="top" style="border-top:0.25pt solid #000; margin:0; padding:0; height:100px;"><b>' . $e($nombreTrab) . '</b><br /><b>' . $e($cargoDesc) . '</b><br /><b>' . $e($agencia['descripcion'] ?? '') . '</b></td>';
         $html .= '<td></td></tr></table>';
