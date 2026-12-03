@@ -131,7 +131,8 @@ class OperationsReportService
                        (SELECT m.abreviatura FROM moneda m WHERE m.id_moneda = c.mon_ent) AS mon_ent_abr,
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = c.mon_ent) AS mon_ent_desc,
                        (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                         WHERE ufc.usuario_financiero_id = c.usuario_financiero_id) AS tiene_complemento
+                         WHERE ufc.usuario_financiero_id = c.usuario_financiero_id
+                           AND ufc.fecha_registro = c.fec_crea_cambio) AS tiene_complemento
                 FROM cambio c
                 INNER JOIN agencia a ON a.id_agencia = c.id_agencia
                 INNER JOIN operacion o ON o.id_operacion = c.id_operacion
@@ -195,10 +196,15 @@ class OperationsReportService
         // Documentos regulatorios disponibles para esta operación (para el panel
         // de detalle). Se basan en los datos almacenados, no en las banderas de
         // impresión (que se consumen al imprimir), de modo que puedan reimprimirse.
+        // El Complemento y el Resultado de Control son artefactos de la Debida
+        // Diligencia, que se captura una sola vez por cliente en la operación en
+        // que es nuevo. Por eso se atan a ESA operación (fecha_registro del
+        // complemento = fecha de creación de la operación) y no al cliente, para
+        // que no aparezcan en todas las operaciones del mismo cliente.
         $detail['documentos'] = array(
             'pcc06'       => (($r['impresion_pcc06'] ?? 'N') === 'S'),
             'complemento' => ((int)($r['tiene_complemento'] ?? 0) > 0),
-            'control'     => ((int)($r['usuario_financiero_id'] ?? 0) > 0),
+            'control'     => ((int)($r['tiene_complemento'] ?? 0) > 0),
         );
 
         return $detail;
@@ -317,7 +323,8 @@ class OperationsReportService
                        (SELECT m.abreviatura FROM moneda m WHERE m.id_moneda = g.mon_ent) AS mon_ent_abr,
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = g.mon_ent) AS mon_ent_desc,
                        (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                         WHERE ufc.usuario_financiero_id = g.usuario_financiero_id) AS tiene_complemento
+                         WHERE ufc.usuario_financiero_id = g.usuario_financiero_id
+                           AND ufc.fecha_registro = g.fec_crea_giro) AS tiene_complemento
                 FROM giro g
                 INNER JOIN agencia ao ON ao.id_agencia = g.id_agencia_origen
                 INNER JOIN agencia ad ON ad.id_agencia = g.id_agencia_destino
@@ -389,7 +396,7 @@ class OperationsReportService
         $detail['documentos'] = array(
             'pcc08'       => (($r['impresion_pcc08'] ?? 'N') === 'S'),
             'complemento' => ((int)($r['tiene_complemento'] ?? 0) > 0),
-            'control'     => ((int)($r['usuario_financiero_id'] ?? 0) > 0),
+            'control'     => ((int)($r['tiene_complemento'] ?? 0) > 0),
         );
 
         return $detail;
@@ -532,7 +539,8 @@ class OperationsReportService
                        (SELECT m.abreviatura FROM moneda m WHERE m.id_moneda = r.mon_ent) AS mon_ent_abr,
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = r.mon_ent) AS mon_ent_desc,
                        (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                         WHERE ufc.usuario_financiero_id = r.usuario_financiero_id) AS tiene_complemento
+                         WHERE ufc.usuario_financiero_id = r.usuario_financiero_id
+                           AND ufc.fecha_registro = r.fec_crea_remesa) AS tiene_complemento
                 FROM remesa r
                 INNER JOIN agencia a ON a.id_agencia = r.id_agencia
                 INNER JOIN trabajador t ON t.cod_trab = r.cod_usuario
@@ -608,7 +616,7 @@ class OperationsReportService
         $detail['documentos'] = array(
             'pcc08'       => (($r['impresion_pcc08'] ?? 'N') === 'S'),
             'complemento' => ((int)($r['tiene_complemento'] ?? 0) > 0),
-            'control'     => ((int)($r['usuario_financiero_id'] ?? 0) > 0),
+            'control'     => ((int)($r['tiene_complemento'] ?? 0) > 0),
         );
 
         return $detail;
