@@ -255,6 +255,7 @@ class CajeroCambioService
         return DB::selectOne("
             SELECT c.*,
                 uf.nombres, uf.ape_pat, uf.ape_mat,
+                uf.imprimir_formulario, uf.imprimir_resultado_control,
                 m_rec.abreviatura AS moneda_recibida,
                 m_ent.abreviatura AS moneda_entregada,
                 a.descripcion AS agencia
@@ -916,6 +917,12 @@ class CajeroCambioService
                 );
             }
 
+            $ufFlags = DB::selectOne(
+                "SELECT imprimir_formulario, imprimir_resultado_control
+                   FROM usuario_financiero WHERE id = :id",
+                [':id' => $idUsuarioFinanciero]
+            ) ?? [];
+
             return [
                 'success' => true,
                 'message' => 'Operación registrada correctamente.',
@@ -923,6 +930,8 @@ class CajeroCambioService
                     'id_cambio'        => (int) $idCambio,
                     'id_operacion'     => $idOperacion,
                     'tipo_operacion'   => $idOperacion === 1 ? 'COMPRA' : 'VENTA',
+                    'imprimir_formulario'        => $ufFlags['imprimir_formulario'] ?? 'N',
+                    'imprimir_resultado_control' => $ufFlags['imprimir_resultado_control'] ?? 'N',
                     'mon_rec'          => $monRec,
                     'mon_ent'          => $monEnt,
                     'moneda_recibida'  => $monRecAbr,

@@ -1839,6 +1839,12 @@ class CajeroRemesaService
                 $facturaData
             );
 
+            $ufFlags = DB::selectOne(
+                "SELECT imprimir_formulario, imprimir_resultado_control
+                   FROM usuario_financiero WHERE id = :id",
+                [':id' => $idUsuarioFinanciero]
+            ) ?? [];
+
             return [
                 'success' => true,
                 'message' => 'Remesa registrada correctamente.',
@@ -1847,6 +1853,9 @@ class CajeroRemesaService
                     'codigo'            => $codigo,
                     'correlativo'       => $correlativo,
                     'id_operacion'      => $idOperacion,
+                    'impresion_pcc08'            => $impresionPcc08,
+                    'imprimir_formulario'        => $ufFlags['imprimir_formulario'] ?? 'N',
+                    'imprimir_resultado_control' => $ufFlags['imprimir_resultado_control'] ?? 'N',
                     'moneda_enviada'    => $monEntAbr,
                     'moneda_enviada_abr' => $monEntAbr,
                     'moneda_recibida_abr' => $monRecAbr,
@@ -1887,6 +1896,7 @@ class CajeroRemesaService
         return DB::selectOne("
             SELECT r.*,
                 uf.nombres, uf.ape_pat, uf.ape_mat,
+                uf.imprimir_formulario, uf.imprimir_resultado_control,
                 d.nombres AS dest_nombres, d.ape_pat AS dest_ape_pat, d.ape_mat AS dest_ape_mat,
                 d.cuenta AS dest_cuenta, d.id_banco_chile AS dest_id_banco,
                 m_rec.abreviatura AS moneda_recibida,

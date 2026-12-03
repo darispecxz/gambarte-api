@@ -5,6 +5,7 @@ use App\Modules\Cajero\Controllers\CajeroCambioController;
 use App\Modules\Cajero\Controllers\CajeroMovimientosController;
 use App\Modules\Cajero\Controllers\CajeroGiroController;
 use App\Modules\Cajero\Controllers\CajeroRemesaController;
+use App\Modules\Cajero\Controllers\CajeroFormularioUifController;
 use App\Modules\Cajero\Controllers\PosCuentaController;
 use App\Modules\Cajero\Controllers\HermesDocumentController;
 use App\Modules\Cajero\Controllers\CajeroHermesController;
@@ -64,6 +65,16 @@ Route::prefix('cajero')->middleware(['jwt', 'role:1,2,4,6'])->group(function () 
          ->where('id', '[0-9]+');
     Route::get('/factura-cambio-pdf/{id}', [CajeroCambioController::class, 'facturaPdf'])
          ->where('id', '[0-9]+');
+
+    // Formularios regulatorios UIF (impresión en caja, idénticos al legacy)
+    Route::get('/pcc06-pdf/{id}', [CajeroFormularioUifController::class, 'pcc06'])
+         ->where('id', '[0-9]+');
+    Route::get('/pcc08-pdf/{operacion}/{id}', [CajeroFormularioUifController::class, 'pcc08'])
+         ->where(['operacion' => '[0-9]+', 'id' => '[0-9]+']);
+    Route::get('/formulario-complemento-pdf/{operacion}/{id}', [CajeroFormularioUifController::class, 'complemento'])
+         ->where(['operacion' => '[0-9]+', 'id' => '[0-9]+']);
+    Route::get('/formulario-control-pdf/{operacion}/{id}', [CajeroFormularioUifController::class, 'control'])
+         ->where(['operacion' => '[0-9]+', 'id' => '[0-9]+']);
 
     // Remesas
     Route::post('/verificar-uif-remesa',    [CajeroRemesaController::class, 'verificarUif']);

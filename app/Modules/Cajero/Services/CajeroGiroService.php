@@ -873,11 +873,21 @@ class CajeroGiroService
                 ($destinatario['ape_mat'] ?? '')
             ));
 
+            $ufFlags = DB::selectOne(
+                "SELECT imprimir_formulario, imprimir_resultado_control
+                   FROM usuario_financiero WHERE id = :id",
+                [':id' => $idUsuarioFinanciero]
+            ) ?? [];
+
             return [
                 'success' => true,
                 'message' => 'Giro registrado correctamente.',
                 'data'    => [
                     'id_giro'              => (int) $idGiro,
+                    'id_operacion'         => self::ID_OPERACION_GIRO,
+                    'impresion_pcc08'            => $impresionPcc08,
+                    'imprimir_formulario'        => $ufFlags['imprimir_formulario'] ?? 'N',
+                    'imprimir_resultado_control' => $ufFlags['imprimir_resultado_control'] ?? 'N',
                     'codigo'               => $codigo,
                     'correlativo_agencia'  => $correlativoAgencia,
                     'correlativo_destino'  => $correlativoDestino,
@@ -1493,6 +1503,7 @@ class CajeroGiroService
         return DB::selectOne("
             SELECT g.*,
                 uf.nombres, uf.ape_pat, uf.ape_mat,
+                uf.imprimir_formulario, uf.imprimir_resultado_control,
                 d.nombres AS dest_nombres, d.ape_pat AS dest_ape_pat, d.ape_mat AS dest_ape_mat,
                 m.abreviatura AS moneda,
                 ao.descripcion AS agencia_origen,

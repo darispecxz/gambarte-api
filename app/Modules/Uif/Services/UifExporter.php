@@ -152,6 +152,321 @@ class UifExporter
     }
 
     // ===================================================================
+    //  Formulario Complemento (Registro/Actualización de Datos Cliente)
+    // ===================================================================
+
+    public function complementoPdf(int $operacion, int $id): array
+    {
+        $titular = $this->resolveTitular($operacion, $id);
+        if (!$titular) {
+            abort(404, 'Operación no encontrada para el Formulario Complemento.');
+        }
+
+        $uf = RawConnection::selectOne(
+            "SELECT * FROM usuario_financiero WHERE id = :id",
+            [':id' => $titular['usuario_financiero_id']]
+        );
+        if (!$uf) {
+            abort(404, 'Usuario financiero no encontrado.');
+        }
+
+        $comp = RawConnection::selectOne(
+            "SELECT * FROM usuario_financiero_complemento WHERE usuario_financiero_id = :id",
+            [':id' => $titular['usuario_financiero_id']]
+        ) ?? [];
+
+        $agencia = RawConnection::selectOne(
+            "SELECT * FROM agencia WHERE id_agencia = :id",
+            [':id' => $titular['id_agencia']]
+        ) ?? [];
+
+        $html = $this->buildComplementoHtml($uf, $comp, $agencia, (string) $titular['fecha']);
+        $pdf  = $this->renderPdf($html, 'FORMULARIO COMPLEMENTO', '7pt');
+
+        // Paridad con el legacy: al imprimir, el cliente deja de estar pendiente.
+        RawConnection::execute(
+            "UPDATE usuario_financiero SET imprimir_formulario = 'N' WHERE id = :id",
+            [':id' => (int) $uf['id']]
+        );
+
+        $code = str_pad((string) $titular['usuario_financiero_id'], 6, '0', STR_PAD_LEFT);
+        return ['binary' => $pdf, 'filename' => "FORMULARIO_COMPLEMENTO_{$code}.pdf"];
+    }
+
+    // ===================================================================
+    //  Resultado Consulta a Listas de Control
+    // ===================================================================
+
+    public function controlPdf(int $operacion, int $id): array
+    {
+        $titular = $this->resolveTitular($operacion, $id);
+        if (!$titular) {
+            abort(404, 'Operación no encontrada para el Resultado de Control.');
+        }
+
+        $uf = RawConnection::selectOne(
+            "SELECT * FROM usuario_financiero WHERE id = :id",
+            [':id' => $titular['usuario_financiero_id']]
+        );
+        if (!$uf) {
+            abort(404, 'Usuario financiero no encontrado.');
+        }
+
+        $usuario = RawConnection::selectOne(
+            "SELECT * FROM usuario WHERE cod_usuario = :cod",
+            [':cod' => $titular['cod_usuario']]
+        ) ?? [];
+
+        $agencia = RawConnection::selectOne(
+            "SELECT * FROM agencia WHERE id_agencia = :id",
+            [':id' => $titular['id_agencia']]
+        ) ?? [];
+
+        $trabajador = [];
+        if (!empty($usuario['cod_trab'])) {
+            $trabajador = RawConnection::selectOne(
+                "SELECT * FROM trabajador WHERE cod_trab = :id",
+                [':id' => $usuario['cod_trab']]
+            ) ?? [];
+        }
+
+        $tipoDocDesc = $this->descripcion('tipo_doc_identidad', 'id_tipo_doc_identidad', $uf['id_tipo_doc_identidad'] ?? 0);
+        $cargoDesc   = $this->descripcion('cargo', 'id_cargo', $trabajador['id_cargo'] ?? 0);
+
+        $html = $this->buildControlHtml($uf, $usuario, $agencia, $trabajador, $tipoDocDesc, $cargoDesc, (string) $titular['fecha']);
+        $pdf  = $this->renderPdf($html, 'LISTAS CONTROL');
+
+        // Paridad con el legacy: al imprimir, el resultado deja de estar pendiente.
+        RawConnection::execute(
+            "UPDATE usuario_financiero SET imprimir_resultado_control = 'N' WHERE id = :id",
+            [':id' => (int) $uf['id']]
+        );
+
+        $code = str_pad((string) $titular['usuario_financiero_id'], 6, '0', STR_PAD_LEFT);
+        return ['binary' => $pdf, 'filename' => "LISTAS_CONTROL_{$code}.pdf"];
+    }
+
+    /**
+     * Resuelve la operación (1/2 cambio, 3 giro, 4 remesa) al titular de la
+     * operación: usuario financiero, cajero, agencia y fecha de la operación.
+     */
+    private function resolveTitular(int $operacion, int $id): ?array
+    {
+        if ($operacion === 3) {
+            return RawConnection::selectOne(
+                "SELECT usuario_financiero_id, cod_usuario, id_agencia_origen AS id_agencia, fec_crea_giro AS fecha
+                   FROM giro WHERE id_giro = :id",
+                [':id' => $id]
+            );
+        }
+        if ($operacion === 4) {
+            return RawConnection::selectOne(
+                "SELECT usuario_financiero_id, cod_usuario, id_agencia, fec_crea_remesa AS fecha
+                   FROM remesa WHERE id_remesa = :id",
+                [':id' => $id]
+            );
+        }
+        return RawConnection::selectOne(
+            "SELECT usuario_financiero_id, cod_usuario, id_agencia, fec_crea_cambio AS fecha
+               FROM cambio WHERE id_cambio = :id",
+            [':id' => $id]
+        );
+    }
+
+    private function cargoListasControl($id): string
+    {
+        if (!$id) return '';
+        return (string) RawConnection::scalar(
+            "SELECT cargo FROM listas_cargos WHERE id = :id",
+            [':id' => $id]
+        );
+    }
+
+    private function buildComplementoHtml($uf, $comp, $agencia, string $fecha): string
+    {
+        $logoImg = $this->imgBase64('gmbsrl.png');
+
+        $nivel = (int) ($uf['nivel_impresion_formulario'] ?? 1);
+
+        $fechaFmt = $fecha ? date('d/m/Y', strtotime($fecha)) : '';
+        $partes   = $fechaFmt ? explode('/', $fechaFmt) : ['', '', ''];
+        $dia      = $partes[0] ?? '';
+        $mes      = $partes[1] ?? '';
+        $anyo     = $partes[2] ?? '';
+
+        $nombreCompleto = trim(($uf['nombres'] ?? '') . ' ' . ($uf['ape_pat'] ?? '') . ' ' . ($uf['ape_mat'] ?? ''));
+        if ($nivel === 2 && !empty($comp['c_apellido_casada'])) {
+            $nombreCompleto .= ' de ' . $comp['c_apellido_casada'];
+        }
+
+        $fechaNac = !empty($uf['fecha_nacimiento']) ? date('d/m/Y', strtotime($uf['fecha_nacimiento'])) : '';
+
+        $respuestaPep = 'No encontrado en listas';
+        if (($uf['encontrado_listas_control'] ?? 'N') === 'S') {
+            $respuestaPep = 'PEP  ' . ($uf['stipo_pep'] ?? '');
+        }
+
+        $fueFuncionario = (($comp['c_dependiente_estado_anterior'] ?? 'N') === 'S') ? 'SI' : 'N0';
+
+        $fechaIniAnt = !empty($comp['c_fecha_inicio_trabajo_anterior']) ? date('d/m/Y', strtotime($comp['c_fecha_inicio_trabajo_anterior'])) : '';
+        $fechaFinAnt = !empty($comp['c_fecha_fin_trabajo_anterior']) ? date('d/m/Y', strtotime($comp['c_fecha_fin_trabajo_anterior'])) : '';
+
+        $paisDesc      = $this->descripcion('pais', 'id_pais', $uf['id_pais'] ?? 0);
+        $estadoCivil   = $this->descripcion('estado_civil', 'id_estado_civil', $uf['id_estado_civil'] ?? 0);
+        $ocupacionDesc = $this->descripcion('ocupacion', 'id_ocupacion', $uf['id_ocupacion'] ?? 0);
+        $actPrincipal  = $this->descActividad($uf['id_actividad_economica'] ?? 0);
+        $actSecundaria = $this->descActividad($comp['c_actividad_secundaria_id'] ?? 0);
+        $expedicionDesc = ($uf['id_expedicion'] ?? 0) != 0
+            ? $this->descripcion('expedicion', 'id_expedicion', $uf['id_expedicion'])
+            : '';
+        $cargoAnterior = $this->cargoListasControl($comp['c_cargo_trabajo_anterior_id'] ?? 0);
+        $cargoActual   = $this->cargoListasControl($comp['c_cargo_trabajo_actual_id'] ?? 0);
+
+        $e = fn($v) => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+
+        $brd = 'border: 1px solid black; border-collapse: collapse;';
+        $hdr = 'text-align: left; border: 1px solid black; border-collapse: collapse; background-color: chocolate; color: white;';
+
+        $html  = '<div>';
+        $html .= '<table align="center" border="0" cellpadding="2" cellspacing="2" width="100%"><tr>';
+        $html .= '<td align="left" colspan="2" width="25%"><img src="' . $logoImg . '" width="160" /></td>';
+        $html .= '</tr>';
+        $html .= '<tr>';
+        $html .= '<td align="right" style="text-align: right;"><h3>ELABORADO EN FECHA</h3></td>';
+        $html .= '<td align="right"><table style="' . $brd . '">';
+        $html .= '<tr style="' . $brd . ' background-color: chocolate;">';
+        $html .= '<th style="' . $brd . ' color: white;">Lugar/Agencia</th>';
+        $html .= '<th style="' . $brd . ' color: white;">D&iacute;a</th>';
+        $html .= '<th style="' . $brd . ' color: white;">Mes</th>';
+        $html .= '<th style="' . $brd . ' color: white;">A&ntilde;o</th>';
+        $html .= '</tr><tr>';
+        $html .= '<td style="' . $brd . '">' . $e($agencia['descripcion'] ?? '') . '</td>';
+        $html .= '<td style="' . $brd . '">' . $e($dia) . '</td>';
+        $html .= '<td style="' . $brd . '">' . $e($mes) . '</td>';
+        $html .= '<td style="' . $brd . '">' . $e($anyo) . '</td>';
+        $html .= '</tr></table></td></tr></table>';
+
+        $html .= '<table cellspacing="0" width="100%" style="table-layout: fixed;margin: 0 auto; ' . $brd . '">';
+        $html .= '<col width="12%"><col width="33%"><col width="55%">';
+
+        $html .= '<tr style="text-align: center; ' . $hdr . '"><th colspan="3" style="text-align: center; ' . $brd . ' color: white;"><h3 style="text-align: center;">FORMULARIO - REGISTRO/ACTUALIZACION DE DATOS CLIENTE/USUARIO EXTERNO PERSONA NATURAL</h3></th></tr>';
+        $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS PERSONALES: </h3></th></tr>';
+
+        $row = fn($num, $label, $val) => '<tr style="' . $brd . '"><td align="left">' . $num . '.- </td><td align="left"><b>' . $label . '</b></td><td align="left">' . $e($val) . '</td></tr>';
+
+        $html .= $row('1', 'NOMBRES Y APELLIDOS', $nombreCompleto);
+        $html .= $row('2', 'FECHA DE NACIMIENTO', $fechaNac);
+        $html .= $row('3', 'NACIONALIDAD', $paisDesc);
+        $html .= $row('4', 'N&deg; DE DOCUMENTO', trim(($uf['num_doc_identidad'] ?? '') . ' ' . $expedicionDesc));
+        $html .= $row('5', 'NIT', $uf['nit'] ?? '');
+        $html .= $row('6', 'ESTADO CIVIL', $estadoCivil);
+        $html .= $row('7', 'DOMICILIO PARTICULAR', $uf['domicilio'] ?? '');
+        $html .= $row('8', 'DOMICILIO COMERCIAL', $uf['e_direccion'] ?? '');
+        $html .= $row('9', 'TELEFONO PARTICULAR', $uf['tel_dom'] ?? '');
+        $html .= $row('10', 'TELEFONO COMERCIAL', $uf['tel_trab'] ?? '');
+        $html .= $row('11', 'PROFESION', $ocupacionDesc);
+        $html .= $row('12', 'ACTIVIDAD PRINCIPAL', $actPrincipal);
+
+        if ($nivel === 2) {
+            $html .= $row('13', 'ACTIVIDAD SECUNDARIA', $actSecundaria);
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS LABORALES: </h3></th></tr>';
+            $html .= $row('14', 'EMPRESA DE TRABAJO', $uf['e_trabajo'] ?? '');
+            $html .= $row('15', 'CARGO', $uf['e_cargo'] ?? '');
+            $html .= $row('16', 'INGRESOS MENSUALES', ($comp['c_ingresos'] ?? '') . ' Bolivianos');
+            $html .= $row('17', 'INGRESOS ACT. SECUNDARIA', ($comp['c_ingresos_actividad_secundaria'] ?? '') . ' Bolivianos');
+            $fechaIng = !empty($comp['c_fecha_ingreso']) ? date('d/m/Y', strtotime($comp['c_fecha_ingreso'])) : '';
+            $html .= $row('18', 'FECHA DE INGRESO', $fechaIng);
+            $html .= $row('19', 'EXPERIENCIA EN EL TRABAJO', $comp['c_experiencia_trabajo'] ?? '');
+            $html .= $row('20', 'EXPERIENCIA EN EL RUBRO O ACTIVIDAD', $comp['c_experiencia_trabajo'] ?? '');
+
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">REFERENCIAS PERSONALES, COMERCIALES Y BANCARIAS: </h3></th></tr>';
+            $html .= $row('21', 'REFERENCIAS PERSONALES', $comp['c_referencias_personales'] ?? '');
+            $html .= $row('22', 'REFERENCIAS COMERCIALES', $comp['c_referencias_comerciales'] ?? '');
+            $html .= $row('23', 'REFERENCIAS BANCARIAS', $comp['c_referencias_bancarias'] ?? '');
+
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS PEP: </h3></th></tr>';
+            $html .= '<tr style="' . $brd . '"><td align="left">24.- </td><td align="left"><b>PEP</b></td>';
+            $html .= '<td align="left" style="' . $brd . '">Resultado Match Listas S/N <br><hr style="border: none; border-top: 5px solid black;">' . $e($respuestaPep) . '</td></tr>';
+
+            $html .= '<tr style="text-align: center;"><th colspan="3" style="text-align: center;"><h3 style="text-align: left;">&iquest;FUE FUNCIONARIO DE UNA INSTITUCION P&Uacute;BLICA DEPENDIENTE DEL ESTADO? </h3></th></tr>';
+            $html .= '<tr style="' . $brd . '"><td align="left">25.- </td><td align="left"><b>' . $e($fueFuncionario) . '</b></td><td align="left"><b>EN CASO DE SER AFIRMATIVA SU RESPUESTA INDIQUE LAS SIGUIENTES OPCIONES</b></td></tr>';
+            $html .= $row('26', 'ENTIDAD EN LA QUE TRABAJ&Oacute;', $comp['c_entidad_trabajo_anterior'] ?? '');
+            $html .= $row('27', 'DESDE Y HASTA QUE FECHA', trim($fechaIniAnt . ' - ' . $fechaFinAnt));
+            $html .= $row('28', 'CARGO QUE OCUP&Oacute;', $cargoAnterior);
+
+            $html .= '<tr style="text-align: center;"><th colspan="3" style="text-align: center;"><h3 style="text-align: left;">&iquest;ACTUALMENTE ES FUNCIONARIO DE UNA INSTITUCION P&Uacute;BLICA DEPENDIENTE DEL ESTADO? </h3></th></tr>';
+            $html .= $row('29', 'ENTIDAD EN LA QUE TRABAJA', $comp['c_entidad_trabajo_actual'] ?? '');
+            $html .= $row('30', 'CARGO QUE OCUPA', $cargoActual);
+
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS CONYUGE: </h3></th></tr>';
+            $nombreConyugue = trim(($comp['c_nombres_conyugue'] ?? '') . ' ' . ($comp['c_apellido_paterno_conyugue'] ?? '') . ' ' . ($comp['c_apellido_materno_conyugue'] ?? ''));
+            if (!empty($comp['c_apellido_casada_conyugue'])) {
+                $nombreConyugue .= ' de ' . $comp['c_apellido_casada_conyugue'];
+            }
+            $html .= $row('31', 'NOMBRE DE CONYUGE', $nombreConyugue);
+            $html .= $row('32', 'PROFESION (CONYUGE)', $this->descripcion('ocupacion', 'id_ocupacion', $comp['c_profesion_conyugue_id'] ?? 0));
+            $html .= $row('33', 'ACTIVIDAD PRINCIPAL (CONYUGE)', $this->descActividad($comp['c_actividad_principal_conyugue_id'] ?? 0));
+            $html .= $row('34', 'ACTIVIDAD SECUNDARIA (CONYUGE)', $this->descActividad($comp['c_actividad_secundaria_conyugue_id'] ?? 0));
+            $html .= $row('35', 'LUGAR DE TRABAJO (CONYUGE)', $comp['c_lugar_trabajo_conyugue'] ?? '');
+            $html .= $row('36', 'CARGO (CONYUGE)', $this->cargoListasControl($comp['c_cargo_conyugue_id'] ?? 0));
+            $html .= $row('36', 'INGRESOS (PROMEDIO MENSUAL) (CONYUGE)', ($comp['c_ingreso_mensual_conyugue'] ?? '') . ' Bolivianos');
+        }
+
+        $html .= '</table>';
+
+        $html .= '<table align="center" border="0" cellpadding="2" cellspacing="2" width="100%"><tr>';
+        $html .= '<td align="justify" style="font-size:xx-small">JURO QUE TODOS LOS DATOS DECLARADOS EN EL PRESENTE DOCUMENTO, A LA FECHA DEL FORMULARIO QUE FIGURAN, CORRESPONDEN A LA VERDAD. DE COMPROBARSE LA FALSEDAD DE ALGUNO DE ELLOS, SER&Eacute; SUJETO A LA SANCI&Oacute;N QUE ESTABLECE LA LEY. ME COMPROMETO EN CASO DE SER REQUERIDO, A PRESENTAR LA DOCUMENTACI&Oacute;N QUE SUSTENTE LO DECLARADO A EFECTO DE VERIFICACI&Oacute;N. EL CONTENIDO DE LA PRESENTE DECLARACI&Oacute;N ES DE EXCLUSIVA RESPONSABILIDAD DEL DECLARANTE.</td></tr></table>';
+
+        $html .= '<table align="center" border="0" cellpadding="1" cellspacing="10" width="100%">';
+        $html .= '<tr><td align="center" valign="top" style="height:20px;">&nbsp;</td></tr><tr>';
+        $html .= '<td align="center" valign="top" style="border-top:0.25pt solid #000; margin:0; padding:0; height:90px;"><b>FIRMA DEL CLIENTE/USUARIO</b><br /> C.I.: ..........................................</td>';
+        $html .= '<td></td>';
+        $html .= '<td align="center" valign="top" style="border-top:0.25pt solid #000; margin:0; padding:0; height:90px;"><b>FIRMA Y SELLO DEL FUNCIONARIO GAMBARTE BOLIVIA</b><br /></td>';
+        $html .= '</tr></table>';
+        $html .= '</div>';
+
+        return $html;
+    }
+
+    private function buildControlHtml($uf, $usuario, $agencia, $trabajador, string $tipoDocDesc, string $cargoDesc, string $fecha): string
+    {
+        $logoImg = $this->imgBase64('gmbsrl.png');
+        $e = fn($v) => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+
+        $fechaFmt = $fecha ? date('d/m/Y', strtotime($fecha)) : '';
+
+        $resultado = (($uf['encontrado_listas_control'] ?? 'N') === 'N')
+            ? 'No se encuentra en Listas'
+            : 'PEP (' . ($uf['stipo_pep'] ?? '') . ')';
+
+        $nombreUf   = trim(($uf['nombres'] ?? '') . ' ' . ($uf['ape_pat'] ?? '') . ' ' . ($uf['ape_mat'] ?? ''));
+        $nombreTrab = trim(($trabajador['nom_trab'] ?? '') . ' ' . ($trabajador['ape_pat_trab'] ?? '') . ' ' . ($trabajador['ap_mat_trab'] ?? ''));
+
+        $html  = '<div>';
+        $html .= '<table align="center" border="0" cellpadding="2" cellspacing="2" width="100%"><tr>';
+        $html .= '<td align="left" width="25%"><img src="' . $logoImg . '" width="160" /></td>';
+        $html .= '<td colspan="2" align="right"><h3>Usuario: ' . $e($usuario['login_usu'] ?? '') . '</h3></td></tr>';
+        $html .= '<tr style="text-align: center;"><td colspan="3" align="center" style="text-align: center;"><h2 style="text-align: center;">RESULTADO CONSULTA A LISTAS DE CONTROL</h2></td></tr>';
+        $html .= '<tr><td colspan="2" align="left"><b>Agencia/Oficina Consulta: </b>' . $e($agencia['descripcion'] ?? '') . '</td>';
+        $html .= '<td align="right"><b>Fecha:</b> ' . $e($fechaFmt) . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Tipo de Doc. de Ident.: </b>' . $e($tipoDocDesc) . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Nro. Doc. De Ident.: </b>' . $e($uf['num_doc_identidad'] ?? '') . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Nombres y Apellidos: </b>' . $e($nombreUf) . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Tipo de listas Consultadas: </b>PEP, OFAC, CSNU, Interpol</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Resultado de Consulta: "' . $e($resultado) . '" </b></td></tr>';
+        $html .= '</table>';
+
+        $html .= '<table align="center" border="0" cellpadding="1" cellspacing="30" width="100%">';
+        $html .= '<tr><td align="center" valign="top" style="height:40px;">&nbsp;</td></tr><tr>';
+        $html .= '<td></td>';
+        $html .= '<td align="center" valign="top" style="border-top:0.25pt solid #000; margin:0; padding:0; height:100px;"><b>' . $e($nombreTrab) . '</b><br /><b>' . $e($cargoDesc) . '</b><br /><b>' . $e($agencia['descripcion'] ?? '') . '</b></td>';
+        $html .= '<td></td></tr></table>';
+        $html .= '</div>';
+
+        return $html;
+    }
+
+    // ===================================================================
     //  Blank PCC Form
     // ===================================================================
 
@@ -343,9 +658,9 @@ class UifExporter
     //  PDF Rendering
     // ===================================================================
 
-    private function renderPdf(string $html, string $title): string
+    private function renderPdf(string $html, string $title, string $fontSize = '8pt'): string
     {
-        $page = $this->wrapHtml($html, $title, '8pt');
+        $page = $this->wrapHtml($html, $title, $fontSize);
         return $this->dompdfRender($page);
     }
 
