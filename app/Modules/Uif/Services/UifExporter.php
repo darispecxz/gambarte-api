@@ -81,9 +81,30 @@ class UifExporter
 
     public function pcc08Pdf(int $operacion, int $id): array
     {
+        // Giro internacional (16) y remesa familiar (4) comparten la tabla
+        // remesa y la clave id_transaccion = id_remesa. La vista v_pcc08 puede
+        // normalizar el id_operacion a uno u otro código, así que para remesas
+        // aceptamos ambos (de lo contrario el PCC-08 de un giro internacional
+        // devolvía "Registro PCC-08 no encontrado").
+        if ($operacion === 3) {
+            $opsCandidatas = [3];
+        } elseif ($operacion === 16 || $operacion === 4) {
+            $opsCandidatas = [16, 4];
+        } else {
+            $opsCandidatas = [$operacion];
+        }
+
+        $placeholders = [];
+        $params       = [':id' => $id];
+        foreach ($opsCandidatas as $i => $op) {
+            $key                = ':op' . $i;
+            $placeholders[]     = $key;
+            $params[$key]       = $op;
+        }
+
         $pcc = RawConnection::selectOne(
-            "SELECT * FROM v_pcc08 WHERE id_operacion = :operacion AND id_transaccion = :id",
-            [':operacion' => $operacion, ':id' => $id]
+            "SELECT * FROM v_pcc08 WHERE id_transaccion = :id AND id_operacion IN (" . implode(',', $placeholders) . ")",
+            $params
         );
         $empresa = RawConnection::selectOne("SELECT * FROM empresa");
 
