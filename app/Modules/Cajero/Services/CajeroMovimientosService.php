@@ -119,7 +119,7 @@ class CajeroMovimientosService
      */
     public function traspasoBoveda(
         int $codUsuario, int $idAgencia, int $idCaja,
-        float $monto, string $concepto, array $cortes, string $ip
+        float $monto, string $concepto, array $cortes, string $ip, ?string $uuid = null
     ): array {
         if ($monto <= 0) {
             return ['success' => false, 'message' => 'El monto debe ser mayor a 0'];
@@ -143,7 +143,8 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => 'No se encontró bóveda para esta moneda'];
         }
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
+        if ($__replay = $this->replay($uuid)) return $__replay;
 
         return DB::transaction(function () use ($idCaja, $caja, $boveda, $monto, $concepto, $cortes, $fecha, $idAgencia, $codUsuario, $ip, $uuid, $saldoActual) {
             DB::execute(
@@ -182,7 +183,7 @@ class CajeroMovimientosService
      */
     public function traspasoCajero(
         int $codUsuario, int $idAgencia, int $idCajaOrigen, int $idCajaDestino,
-        float $monto, string $concepto, array $cortes, string $ip
+        float $monto, string $concepto, array $cortes, string $ip, ?string $uuid = null
     ): array {
         if ($monto <= 0) {
             return ['success' => false, 'message' => 'El monto debe ser mayor a 0'];
@@ -233,7 +234,8 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => "El monto excedería el máximo de la caja destino"];
         }
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
+        if ($__replay = $this->replay($uuid)) return $__replay;
 
         return DB::transaction(function () use ($idCajaOrigen, $idCajaDestino, $cajaOrigen, $cajaDestino, $monto, $concepto, $cortes, $fecha, $idAgencia, $codUsuario, $ip, $uuid, $saldoOrigen, $saldoDestino) {
             DB::execute(
@@ -275,7 +277,7 @@ class CajeroMovimientosService
      */
     public function transferenciaBoveda(
         int $codUsuario, int $idAgencia, int $idBovedaOrigen, int $idBovedaDestino,
-        float $monto, string $concepto, array $cortes, string $ip
+        float $monto, string $concepto, array $cortes, string $ip, ?string $uuid = null
     ): array {
         if ($monto <= 0) {
             return ['success' => false, 'message' => 'El monto debe ser mayor a 0'];
@@ -284,20 +286,31 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => 'La bóveda origen y destino no pueden ser la misma'];
         }
 
+        // La bóveda origen DEBE pertenecer a la agencia del cajero autenticado.
+        // Esto impide enviar fondos desde bóvedas de otra agencia.
         $bovedaOrigen = DB::selectOne(
-            "SELECT b.*, m.abreviatura AS moneda FROM boveda b JOIN moneda m ON m.id_moneda = b.id_moneda WHERE b.id_boveda = :id",
-            [':id' => $idBovedaOrigen]
+            "SELECT b.*, m.abreviatura AS moneda FROM boveda b JOIN moneda m ON m.id_moneda = b.id_moneda
+             WHERE b.id_boveda = :id AND b.id_agencia = :ag AND b.estado = 'A'",
+            [':id' => $idBovedaOrigen, ':ag' => $idAgencia]
         );
         if (!$bovedaOrigen) {
-            return ['success' => false, 'message' => 'Bóveda origen no encontrada'];
+            return ['success' => false, 'message' => 'Bóveda origen no encontrada o no pertenece a su agencia'];
         }
 
+        // La bóveda destino puede ser de otra agencia, pero debe estar ACTIVA y ABIERTA hoy.
         $bovedaDestino = DB::selectOne(
-            "SELECT b.*, m.abreviatura AS moneda FROM boveda b JOIN moneda m ON m.id_moneda = b.id_moneda WHERE b.id_boveda = :id",
+            "SELECT b.*, m.abreviatura AS moneda FROM boveda b JOIN moneda m ON m.id_moneda = b.id_moneda
+             WHERE b.id_boveda = :id AND b.estado = 'A'",
             [':id' => $idBovedaDestino]
         );
         if (!$bovedaDestino) {
             return ['success' => false, 'message' => 'Bóveda destino no encontrada'];
+        }
+        if ((int) $bovedaOrigen['id_moneda'] !== (int) $bovedaDestino['id_moneda']) {
+            return ['success' => false, 'message' => 'La bóveda origen y destino deben ser de la misma moneda'];
+        }
+        if (!$this->bovedaAbiertaHoy($idBovedaDestino)) {
+            return ['success' => false, 'message' => 'La bóveda destino no está abierta. Solicite su apertura en la agencia destino.'];
         }
         if ($err = $this->errorCortes($cortes, (int) $bovedaOrigen['id_moneda'], $monto)) {
             return ['success' => false, 'message' => $err];
@@ -310,7 +323,8 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => "Fondos insuficientes en bóveda origen. Disponible: " . number_format($disponible, 2)];
         }
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
+        if ($__replay = $this->replay($uuid)) return $__replay;
 
         return DB::transaction(function () use ($idBovedaOrigen, $idBovedaDestino, $bovedaOrigen, $bovedaDestino, $monto, $concepto, $cortes, $idAgencia, $codUsuario, $ip, $uuid, $saldoOrigen) {
             DB::execute(
@@ -361,7 +375,7 @@ class CajeroMovimientosService
      */
     public function transferenciaCajaAgencia(
         int $codUsuario, int $idAgencia, int $idCaja, int $idAgenciaDestino,
-        float $monto, string $concepto, array $cortes, string $ip, ?int $idBovedaDestino = null
+        float $monto, string $concepto, array $cortes, string $ip, ?int $idBovedaDestino = null, ?string $uuid = null
     ): array {
         if ($monto <= 0) return ['success' => false, 'message' => 'El monto debe ser mayor a 0'];
 
@@ -394,7 +408,8 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => $err];
         }
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
+        if ($__replay = $this->replay($uuid)) return $__replay;
         $cruzada = (int) $bovedaDestino['id_boveda'] !== (int) $bovedaOrigen['id_boveda'];
 
         return DB::transaction(function () use ($idCaja, $idMoneda, $bovedaOrigen, $bovedaDestino, $monto, $concepto, $cortes, $cruzada, $idAgencia, $idAgenciaDestino, $codUsuario, $ip, $uuid, $saldoActual) {
@@ -454,7 +469,7 @@ class CajeroMovimientosService
     public function egreso(
         int $codUsuario, int $idAgencia, int $idCaja,
         float $monto, string $concepto, string $ip,
-        string $origen = 'caja', string $beneficiario = '', string $categoria = 'otros'
+        string $origen = 'caja', string $beneficiario = '', string $categoria = 'otros', ?string $uuid = null
     ): array {
         if ($monto <= 0) {
             return ['success' => false, 'message' => 'El monto debe ser mayor a 0'];
@@ -479,7 +494,8 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => "Saldo insuficiente en caja. Disponible: " . number_format($saldoActual, 2)];
         }
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
+        if ($__replay = $this->replay($uuid)) return $__replay;
 
         return DB::transaction(function () use ($idCaja, $caja, $monto, $concepto, $fecha, $idAgencia, $codUsuario, $ip, $uuid, $saldoActual, $origen, $beneficiario, $categoria) {
             $idSaldoCaja = null;
@@ -544,6 +560,59 @@ class CajeroMovimientosService
     /**
      * Subir comprobante a un egreso (cajero o contador).
      */
+    /**
+     * Valida (solo lectura) que el egreso pueda recibir comprobante del usuario:
+     * debe existir, ser de su agencia y —si es cajero— haberlo registrado él.
+     * Se llama ANTES de mover el archivo a disco.
+     */
+    public function validarEgresoParaComprobante(int $idEgreso, int $codUsuario, int $idAgencia, bool $esCajero): array
+    {
+        $egreso = DB::selectOne(
+            "SELECT id, id_agencia, cod_usuario_cajero FROM pos_egreso WHERE id = :id",
+            [':id' => $idEgreso]
+        );
+        if (!$egreso) {
+            return ['success' => false, 'message' => 'Egreso no encontrado'];
+        }
+        if ((int) $egreso['id_agencia'] !== $idAgencia) {
+            return ['success' => false, 'message' => 'El egreso no pertenece a su agencia'];
+        }
+        if ($esCajero && (int) $egreso['cod_usuario_cajero'] !== $codUsuario) {
+            return ['success' => false, 'message' => 'El egreso no le pertenece'];
+        }
+        return ['success' => true];
+    }
+
+    /** ¿La operación (por uuid) pertenece al usuario y su agencia? (comprobantes ingreso/transacción) */
+    public function operacionPertenece(string $uuid, string $tipo, int $codUsuario, int $idAgencia): bool
+    {
+        return (bool) DB::selectOne(
+            "SELECT 1 FROM pos_operacion_log
+              WHERE uuid = :uuid AND tipo_operacion = :tipo AND cod_usuario = :usr AND id_agencia = :ag LIMIT 1",
+            [':uuid' => $uuid, ':tipo' => $tipo, ':usr' => $codUsuario, ':ag' => $idAgencia]
+        );
+    }
+
+    /** Devuelve el comprobante de un egreso solo si es de la agencia del solicitante. */
+    public function comprobanteEgresoArchivo(int $idEgreso, int $idAgencia, string $tipo = 'cajero'): ?array
+    {
+        $e = DB::selectOne(
+            "SELECT id_agencia, comprobante_path, comprobante_nombre,
+                    comprobante_aprobacion_path, comprobante_aprobacion_nombre
+             FROM pos_egreso WHERE id = :id",
+            [':id' => $idEgreso]
+        );
+        if (!$e || (int) $e['id_agencia'] !== $idAgencia) {
+            return null;
+        }
+        $path = $tipo === 'aprobacion' ? $e['comprobante_aprobacion_path'] : $e['comprobante_path'];
+        $name = $tipo === 'aprobacion' ? $e['comprobante_aprobacion_nombre'] : $e['comprobante_nombre'];
+        if (!$path) {
+            return null;
+        }
+        return ['path' => $path, 'nombre' => $name];
+    }
+
     public function subirComprobanteEgreso(int $idEgreso, string $filePath, string $fileName, int $codUsuario, string $rol): array
     {
         $egreso = DB::selectOne("SELECT * FROM pos_egreso WHERE id = :id", [':id' => $idEgreso]);
@@ -730,7 +799,7 @@ class CajeroMovimientosService
     public function ingreso(
         int $codUsuario, int $idAgencia, int $idCaja,
         float $monto, string $concepto, string $ip,
-        string $origenIngreso = 'efectivo', string $entregadoPor = '', string $categoria = 'otros'
+        string $origenIngreso = 'efectivo', string $entregadoPor = '', string $categoria = 'otros', ?string $uuid = null
     ): array {
         if ($monto <= 0) {
             return ['success' => false, 'message' => 'El monto debe ser mayor a 0'];
@@ -750,7 +819,8 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => "El ingreso excedería el máximo de la caja (" . number_format((float) $caja['maximo'], 2) . ")"];
         }
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
+        if ($__replay = $this->replay($uuid)) return $__replay;
 
         return DB::transaction(function () use ($idCaja, $caja, $monto, $concepto, $fecha, $idAgencia, $codUsuario, $ip, $uuid, $saldoActual, $origenIngreso, $entregadoPor, $categoria) {
             DB::execute(
@@ -1520,6 +1590,35 @@ class CajeroMovimientosService
         );
     }
 
+    /** ¿La bóveda tiene una sesión abierta hoy (apta para recibir transferencias)? */
+    private function bovedaAbiertaHoy(int $idBoveda): bool
+    {
+        return (bool) DB::selectOne(
+            "SELECT 1 FROM pos_sesion_boveda
+              WHERE id_boveda = :id AND fecha = CURDATE() AND estado = 'abierta' LIMIT 1",
+            [':id' => $idBoveda]
+        );
+    }
+
+    /**
+     * Bóvedas ABIERTAS hoy de la moneda dada, en cualquier agencia, para elegir
+     * destino de una transferencia bóveda→bóveda. Excluye la bóveda origen.
+     */
+    public function bovedasAbiertas(int $idMoneda, int $excluirBoveda = 0): array
+    {
+        return DB::select("
+            SELECT b.id_boveda, b.num_boveda, b.id_agencia, b.id_moneda,
+                   m.abreviatura AS moneda, a.descripcion AS agencia
+            FROM pos_sesion_boveda s
+            JOIN boveda b  ON b.id_boveda = s.id_boveda AND b.estado = 'A'
+            JOIN moneda m  ON m.id_moneda = b.id_moneda
+            JOIN agencia a ON a.id_agencia = b.id_agencia
+            WHERE s.fecha = CURDATE() AND s.estado = 'abierta'
+              AND b.id_moneda = :mon AND b.id_boveda <> :excl
+            ORDER BY a.descripcion
+        ", [':mon' => $idMoneda, ':excl' => $excluirBoveda]);
+    }
+
     /**
      * Suma el detalle de billetes (cortes) usando el catálogo de denominaciones:
      * cada fila aporta valor × multiplicador (de la agrupación) × cantidad.
@@ -1582,6 +1681,42 @@ class CajeroMovimientosService
              VALUES (:uuid, :tipo, :caja, :bov, :usr, :ag, :mon, :monto, :ip, :meta)",
             [':uuid' => $uuid, ':tipo' => $tipo, ':caja' => $idCaja, ':bov' => $idBoveda, ':usr' => $codUsuario, ':ag' => $idAgencia, ':mon' => $idMoneda, ':monto' => $monto, ':ip' => $ip, ':meta' => $metadata]
         );
+    }
+
+    /**
+     * Replay idempotente: si ya existe una operación con este uuid, devuelve su
+     * resultado original. Debe invocarse al inicio de cada método monetario,
+     * antes de cualquier lectura de saldo o mutación.
+     */
+    private function replay(string $uuid): ?array
+    {
+        if ($uuid === '') return null;
+        $row = DB::selectOne(
+            "SELECT uuid, tipo_operacion, monto_total, estado, created_at
+             FROM pos_operacion_log WHERE uuid = :u LIMIT 1",
+            [':u' => $uuid]
+        );
+        if (!$row) return null;
+        // La operación ya fue registrada con este uuid: se devuelve su registro
+        // en vez de ejecutarla de nuevo (evita duplicados ante reintentos/cortes).
+        return [
+            'success' => true,
+            'message' => 'Operación ya procesada (reintento).',
+            'data'    => [
+                'uuid'   => $row['uuid'],
+                'tipo'   => $row['tipo_operacion'],
+                'monto'  => (float) $row['monto_total'],
+                'estado' => $row['estado'],
+                'fecha'  => $row['created_at'],
+                'replay' => true,
+            ],
+        ];
+    }
+
+    /** Valida el formato UUID v4 recibido del cliente (Idempotency-Key). */
+    public static function esUuidValido(string $uuid): bool
+    {
+        return (bool) preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $uuid);
     }
 
     private function uuid(): string

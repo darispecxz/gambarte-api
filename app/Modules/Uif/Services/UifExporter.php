@@ -81,9 +81,30 @@ class UifExporter
 
     public function pcc08Pdf(int $operacion, int $id): array
     {
+        // Giro internacional (16) y remesa familiar (4) comparten la tabla
+        // remesa y la clave id_transaccion = id_remesa. La vista v_pcc08 puede
+        // normalizar el id_operacion a uno u otro código, así que para remesas
+        // aceptamos ambos (de lo contrario el PCC-08 de un giro internacional
+        // devolvía "Registro PCC-08 no encontrado").
+        if ($operacion === 3) {
+            $opsCandidatas = [3];
+        } elseif ($operacion === 16 || $operacion === 4) {
+            $opsCandidatas = [16, 4];
+        } else {
+            $opsCandidatas = [$operacion];
+        }
+
+        $placeholders = [];
+        $params       = [':id' => $id];
+        foreach ($opsCandidatas as $i => $op) {
+            $key                = ':op' . $i;
+            $placeholders[]     = $key;
+            $params[$key]       = $op;
+        }
+
         $pcc = RawConnection::selectOne(
-            "SELECT * FROM v_pcc08 WHERE id_operacion = :operacion AND id_transaccion = :id",
-            [':operacion' => $operacion, ':id' => $id]
+            "SELECT * FROM v_pcc08 WHERE id_transaccion = :id AND id_operacion IN (" . implode(',', $placeholders) . ")",
+            $params
         );
         $empresa = RawConnection::selectOne("SELECT * FROM empresa");
 
@@ -149,6 +170,328 @@ class UifExporter
         $code = str_pad($id, 6, '0', STR_PAD_LEFT);
 
         return ['binary' => $pdf, 'filename' => "PCC-08_{$prefix}{$code}.pdf"];
+    }
+
+    // ===================================================================
+    //  Formulario Complemento (Registro/Actualización de Datos Cliente)
+    // ===================================================================
+
+    public function complementoPdf(int $operacion, int $id): array
+    {
+        $titular = $this->resolveTitular($operacion, $id);
+        if (!$titular) {
+            abort(404, 'Operación no encontrada para el Formulario Complemento.');
+        }
+
+        $uf = RawConnection::selectOne(
+            "SELECT * FROM usuario_financiero WHERE id = :id",
+            [':id' => $titular['usuario_financiero_id']]
+        );
+        if (!$uf) {
+            abort(404, 'Usuario financiero no encontrado.');
+        }
+
+        $comp = RawConnection::selectOne(
+            "SELECT * FROM usuario_financiero_complemento WHERE usuario_financiero_id = :id",
+            [':id' => $titular['usuario_financiero_id']]
+        ) ?? [];
+
+        $agencia = RawConnection::selectOne(
+            "SELECT * FROM agencia WHERE id_agencia = :id",
+            [':id' => $titular['id_agencia']]
+        ) ?? [];
+
+        $html = $this->buildComplementoHtml($uf, $comp, $agencia, (string) $titular['fecha']);
+        $pdf  = $this->renderPdf($html, 'FORMULARIO COMPLEMENTO', '7pt');
+
+        // Paridad con el legacy: al imprimir, el cliente deja de estar pendiente.
+        RawConnection::execute(
+            "UPDATE usuario_financiero SET imprimir_formulario = 'N' WHERE id = :id",
+            [':id' => (int) $uf['id']]
+        );
+
+        $code = str_pad((string) $titular['usuario_financiero_id'], 6, '0', STR_PAD_LEFT);
+        return ['binary' => $pdf, 'filename' => "FORMULARIO_COMPLEMENTO_{$code}.pdf"];
+    }
+
+    // ===================================================================
+    //  Resultado Consulta a Listas de Control
+    // ===================================================================
+
+    public function controlPdf(int $operacion, int $id): array
+    {
+        $titular = $this->resolveTitular($operacion, $id);
+        if (!$titular) {
+            abort(404, 'Operación no encontrada para el Resultado de Control.');
+        }
+
+        $uf = RawConnection::selectOne(
+            "SELECT * FROM usuario_financiero WHERE id = :id",
+            [':id' => $titular['usuario_financiero_id']]
+        );
+        if (!$uf) {
+            abort(404, 'Usuario financiero no encontrado.');
+        }
+
+        $usuario = RawConnection::selectOne(
+            "SELECT * FROM usuario WHERE cod_usuario = :cod",
+            [':cod' => $titular['cod_usuario']]
+        ) ?? [];
+
+        $agencia = RawConnection::selectOne(
+            "SELECT * FROM agencia WHERE id_agencia = :id",
+            [':id' => $titular['id_agencia']]
+        ) ?? [];
+
+        $trabajador = [];
+        if (!empty($usuario['cod_trab'])) {
+            $trabajador = RawConnection::selectOne(
+                "SELECT * FROM trabajador WHERE cod_trab = :id",
+                [':id' => $usuario['cod_trab']]
+            ) ?? [];
+        }
+
+        $tipoDocDesc = $this->descripcion('tipo_doc_identidad', 'id_tipo_doc_identidad', $uf['id_tipo_doc_identidad'] ?? 0);
+        $cargoDesc   = $this->descripcion('cargo', 'id_cargo', $trabajador['id_cargo'] ?? 0);
+
+        $html = $this->buildControlHtml($uf, $usuario, $agencia, $trabajador, $tipoDocDesc, $cargoDesc, (string) $titular['fecha']);
+        $pdf  = $this->renderPdf($html, 'LISTAS CONTROL');
+
+        // Paridad con el legacy: al imprimir, el resultado deja de estar pendiente.
+        RawConnection::execute(
+            "UPDATE usuario_financiero SET imprimir_resultado_control = 'N' WHERE id = :id",
+            [':id' => (int) $uf['id']]
+        );
+
+        $code = str_pad((string) $titular['usuario_financiero_id'], 6, '0', STR_PAD_LEFT);
+        return ['binary' => $pdf, 'filename' => "LISTAS_CONTROL_{$code}.pdf"];
+    }
+
+    /**
+     * Resuelve la operación (1/2 cambio, 3 giro, 4 remesa) al titular de la
+     * operación: usuario financiero, cajero, agencia y fecha de la operación.
+     */
+    private function resolveTitular(int $operacion, int $id): ?array
+    {
+        if ($operacion === 3) {
+            return RawConnection::selectOne(
+                "SELECT usuario_financiero_id, cod_usuario, id_agencia_origen AS id_agencia, fec_crea_giro AS fecha
+                   FROM giro WHERE id_giro = :id",
+                [':id' => $id]
+            );
+        }
+        // Remesa familiar (4) y giro internacional (16) se almacenan en la tabla remesa.
+        if ($operacion === 4 || $operacion === 16) {
+            return RawConnection::selectOne(
+                "SELECT usuario_financiero_id, cod_usuario, id_agencia, fec_crea_remesa AS fecha
+                   FROM remesa WHERE id_remesa = :id",
+                [':id' => $id]
+            );
+        }
+        return RawConnection::selectOne(
+            "SELECT usuario_financiero_id, cod_usuario, id_agencia, fec_crea_cambio AS fecha
+               FROM cambio WHERE id_cambio = :id",
+            [':id' => $id]
+        );
+    }
+
+    private function cargoListasControl($id): string
+    {
+        if (!$id) return '';
+        return (string) RawConnection::scalar(
+            "SELECT cargo FROM listas_cargos WHERE id = :id",
+            [':id' => $id]
+        );
+    }
+
+    private function buildComplementoHtml($uf, $comp, $agencia, string $fecha): string
+    {
+        $logoImg = $this->imgBase64('gmbsrl.png');
+
+        $nivel = (int) ($uf['nivel_impresion_formulario'] ?? 1);
+
+        $fechaFmt = $fecha ? date('d/m/Y', strtotime($fecha)) : '';
+        $partes   = $fechaFmt ? explode('/', $fechaFmt) : ['', '', ''];
+        $dia      = $partes[0] ?? '';
+        $mes      = $partes[1] ?? '';
+        $anyo     = $partes[2] ?? '';
+
+        $nombreCompleto = trim(($uf['nombres'] ?? '') . ' ' . ($uf['ape_pat'] ?? '') . ' ' . ($uf['ape_mat'] ?? ''));
+        if ($nivel === 2 && !empty($comp['c_apellido_casada'])) {
+            $nombreCompleto .= ' de ' . $comp['c_apellido_casada'];
+        }
+
+        $fechaNac = !empty($uf['fecha_nacimiento']) ? date('d/m/Y', strtotime($uf['fecha_nacimiento'])) : '';
+
+        $respuestaPep = 'No encontrado en listas';
+        if (($uf['encontrado_listas_control'] ?? 'N') === 'S') {
+            $respuestaPep = 'PEP  ' . ($uf['stipo_pep'] ?? '');
+        }
+
+        $fueFuncionario = (($comp['c_dependiente_estado_anterior'] ?? 'N') === 'S') ? 'SI' : 'N0';
+
+        $fechaIniAnt = !empty($comp['c_fecha_inicio_trabajo_anterior']) ? date('d/m/Y', strtotime($comp['c_fecha_inicio_trabajo_anterior'])) : '';
+        $fechaFinAnt = !empty($comp['c_fecha_fin_trabajo_anterior']) ? date('d/m/Y', strtotime($comp['c_fecha_fin_trabajo_anterior'])) : '';
+
+        $paisDesc      = $this->descripcion('pais', 'id_pais', $uf['id_pais'] ?? 0);
+        $estadoCivil   = $this->descripcion('estado_civil', 'id_estado_civil', $uf['id_estado_civil'] ?? 0);
+        $ocupacionDesc = $this->descripcion('ocupacion', 'id_ocupacion', $uf['id_ocupacion'] ?? 0);
+        $actPrincipal  = $this->descActividad($uf['id_actividad_economica'] ?? 0);
+        $actSecundaria = $this->descActividad($comp['c_actividad_secundaria_id'] ?? 0);
+        $expedicionDesc = ($uf['id_expedicion'] ?? 0) != 0
+            ? $this->descripcion('expedicion', 'id_expedicion', $uf['id_expedicion'])
+            : '';
+        $cargoAnterior = $this->cargoListasControl($comp['c_cargo_trabajo_anterior_id'] ?? 0);
+        $cargoActual   = $this->cargoListasControl($comp['c_cargo_trabajo_actual_id'] ?? 0);
+
+        $e = fn($v) => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+
+        $brd = 'border: 1px solid black; border-collapse: collapse;';
+        $hdr = 'text-align: left; border: 1px solid black; border-collapse: collapse; background-color: chocolate; color: white;';
+
+        $html  = '<div>';
+        // Cabecera: logo alineado a la izquierda y la tabla "ELABORADO EN FECHA"
+        // alineada a la derecha.
+        $html .= '<table border="0" cellpadding="2" cellspacing="0" width="100%"><tr>';
+        $html .= '<td align="left" valign="middle" width="35%" style="text-align: left;"><img src="' . $logoImg . '" width="160" /></td>';
+        $html .= '<td align="right" valign="middle" width="65%" style="text-align: right;">';
+        $html .= '<table align="right" border="0" cellpadding="0" cellspacing="0"><tr>';
+        $html .= '<td valign="middle" style="text-align: right; padding-right: 8px;"><h3 style="margin:0;">ELABORADO EN FECHA</h3></td>';
+        $html .= '<td valign="middle"><table style="' . $brd . '">';
+        $html .= '<tr style="' . $brd . ' background-color: chocolate;">';
+        $html .= '<th style="' . $brd . ' color: white;">Lugar/Agencia</th>';
+        $html .= '<th style="' . $brd . ' color: white;">D&iacute;a</th>';
+        $html .= '<th style="' . $brd . ' color: white;">Mes</th>';
+        $html .= '<th style="' . $brd . ' color: white;">A&ntilde;o</th>';
+        $html .= '</tr><tr>';
+        $html .= '<td style="' . $brd . '">' . $e($agencia['descripcion'] ?? '') . '</td>';
+        $html .= '<td style="' . $brd . '">' . $e($dia) . '</td>';
+        $html .= '<td style="' . $brd . '">' . $e($mes) . '</td>';
+        $html .= '<td style="' . $brd . '">' . $e($anyo) . '</td>';
+        $html .= '</tr></table></td>';
+        $html .= '</tr></table></td></tr></table>';
+
+        // Layout automático: cada columna se ajusta al ancho de su contenido
+        // (número y etiqueta llevan nowrap), sin dejar huecos entre columnas.
+        $html .= '<table cellspacing="0" width="100%" style="margin: 0 auto; ' . $brd . '">';
+
+        $html .= '<tr style="text-align: center; ' . $hdr . '"><th colspan="3" style="text-align: center; ' . $brd . ' color: white;"><h3 style="text-align: center;">FORMULARIO - REGISTRO/ACTUALIZACION DE DATOS CLIENTE/USUARIO EXTERNO PERSONA NATURAL</h3></th></tr>';
+        $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS PERSONALES: </h3></th></tr>';
+
+        $row = fn($num, $label, $val) => '<tr style="' . $brd . '"><td align="left" style="text-align: left;">' . $num . '.- </td><td align="left" nowrap style="text-align: left;"><b>' . $label . '</b></td><td align="left" style="text-align: left;">' . $e($val) . '</td></tr>';
+
+        $html .= $row('1', 'NOMBRES Y APELLIDOS', $nombreCompleto);
+        $html .= $row('2', 'FECHA DE NACIMIENTO', $fechaNac);
+        $html .= $row('3', 'NACIONALIDAD', $paisDesc);
+        $html .= $row('4', 'N&deg; DE DOCUMENTO', trim(($uf['num_doc_identidad'] ?? '') . ' ' . $expedicionDesc));
+        $html .= $row('5', 'NIT', $uf['nit'] ?? '');
+        $html .= $row('6', 'ESTADO CIVIL', $estadoCivil);
+        $html .= $row('7', 'DOMICILIO PARTICULAR', $uf['domicilio'] ?? '');
+        $html .= $row('8', 'DOMICILIO COMERCIAL', $uf['e_direccion'] ?? '');
+        $html .= $row('9', 'TELEFONO PARTICULAR', $uf['tel_dom'] ?? '');
+        $html .= $row('10', 'TELEFONO COMERCIAL', $uf['tel_trab'] ?? '');
+        $html .= $row('11', 'PROFESION', $ocupacionDesc);
+        $html .= $row('12', 'ACTIVIDAD PRINCIPAL', $actPrincipal);
+
+        if ($nivel === 2) {
+            $html .= $row('13', 'ACTIVIDAD SECUNDARIA', $actSecundaria);
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS LABORALES: </h3></th></tr>';
+            $html .= $row('14', 'EMPRESA DE TRABAJO', $uf['e_trabajo'] ?? '');
+            $html .= $row('15', 'CARGO', $uf['e_cargo'] ?? '');
+            // Texto idéntico al legacy (incluye el "INGRESOSS" con doble S): es un formulario regulatorio.
+            $html .= $row('16', 'INGRESOSS MENSUALES', ($comp['c_ingresos'] ?? '') . ' Bolivianos');
+            $html .= $row('17', 'INGRESOS ACT. SECUNDARIA', ($comp['c_ingresos_actividad_secundaria'] ?? '') . ' Bolivianos');
+            $fechaIng = !empty($comp['c_fecha_ingreso']) ? date('d/m/Y', strtotime($comp['c_fecha_ingreso'])) : '';
+            $html .= $row('18', 'FECHA DE INGRESO', $fechaIng);
+            $html .= $row('19', 'EXPERIENCIA EN EL TRABAJO', $comp['c_experiencia_trabajo'] ?? '');
+            $html .= $row('20', 'EXPERIENCIA EN EL RUBRO O ACTIVIDAD', $comp['c_experiencia_trabajo'] ?? '');
+
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">REFERENCIAS PERSONALES, COMERCIALES Y BANCARIAS: </h3></th></tr>';
+            $html .= $row('21', 'REFERENCIAS PERSONALES', $comp['c_referencias_personales'] ?? '');
+            $html .= $row('22', 'REFERENCIAS COMERCIALES', $comp['c_referencias_comerciales'] ?? '');
+            $html .= $row('23', 'REFERENCIAS BANCARIAS', $comp['c_referencias_bancarias'] ?? '');
+
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS PEP: </h3></th></tr>';
+            $html .= '<tr style="' . $brd . '"><td align="left" style="text-align: left;">24.- </td><td align="left" style="text-align: left;"><b>PEP</b></td>';
+            $html .= '<td align="left" style="text-align: left; ' . $brd . '">Resultado Match Listas S/N <br><hr style="border: none; border-top: 5px solid black;">' . $e($respuestaPep) . '</td></tr>';
+
+            $html .= '<tr style="text-align: center;"><th colspan="3" style="text-align: center;"><h3 style="text-align: left;">&iquest;FUE FUNCIONARIO DE UNA INSTITUCION P&Uacute;BLICA DEPENDIENTE DEL ESTADO? </h3></th></tr>';
+            $html .= '<tr style="' . $brd . '"><td align="left" style="text-align: left;">25.- </td><td align="left" style="text-align: left;"><b>' . $e($fueFuncionario) . '</b></td><td align="left" style="text-align: left;"><b>EN CASO DE SER AFIRMATIVA SU RESPUESTA INDIQUE LAS SIGUIENTES OPCIONES</b></td></tr>';
+            $html .= $row('26', 'ENTIDAD EN LA QUE TRABAJ&Oacute;', $comp['c_entidad_trabajo_anterior'] ?? '');
+            $html .= $row('27', 'DESDE Y HASTA QUE FECHA', trim($fechaIniAnt . ' - ' . $fechaFinAnt));
+            $html .= $row('28', 'CARGO QUE OCUP&Oacute;', $cargoAnterior);
+
+            $html .= '<tr style="text-align: center;"><th colspan="3" style="text-align: center;"><h3 style="text-align: left;">&iquest;ACTUALMENTE ES FUNCIONARIO DE UNA INSTITUCION P&Uacute;BLICA DEPENDIENTE DEL ESTADO? </h3></th></tr>';
+            $html .= $row('29', 'ENTIDAD EN LA QUE TRABAJA', $comp['c_entidad_trabajo_actual'] ?? '');
+            $html .= $row('30', 'CARGO QUE OCUPA', $cargoActual);
+
+            $html .= '<tr style="' . $hdr . '"><th colspan="3" style="' . $hdr . '"><h3 style="text-align: left;">DATOS CONYUGE: </h3></th></tr>';
+            $nombreConyugue = trim(($comp['c_nombres_conyugue'] ?? '') . ' ' . ($comp['c_apellido_paterno_conyugue'] ?? '') . ' ' . ($comp['c_apellido_materno_conyugue'] ?? ''));
+            if (!empty($comp['c_apellido_casada_conyugue'])) {
+                $nombreConyugue .= ' de ' . $comp['c_apellido_casada_conyugue'];
+            }
+            $html .= $row('31', 'NOMBRE DE CONYUGE', $nombreConyugue);
+            $html .= $row('32', 'PROFESION (CONYUGE)', $this->descripcion('ocupacion', 'id_ocupacion', $comp['c_profesion_conyugue_id'] ?? 0));
+            $html .= $row('33', 'ACTIVIDAD PRINCIPAL (CONYUGE)', $this->descActividad($comp['c_actividad_principal_conyugue_id'] ?? 0));
+            $html .= $row('34', 'ACTIVIDAD SECUNDARIA (CONYUGE)', $this->descActividad($comp['c_actividad_secundaria_conyugue_id'] ?? 0));
+            $html .= $row('35', 'LUGAR DE TRABAJO (CONYUGE)', $comp['c_lugar_trabajo_conyugue'] ?? '');
+            $html .= $row('36', 'CARGO (CONYUGE)', $this->cargoListasControl($comp['c_cargo_conyugue_id'] ?? 0));
+            $html .= $row('36', 'INGRESOS (PROMEDIO MENSUAL) (CONYUGE)', ($comp['c_ingreso_mensual_conyugue'] ?? '') . ' Bolivianos');
+        }
+
+        $html .= '</table>';
+
+        $html .= '<table align="center" border="0" cellpadding="2" cellspacing="2" width="100%"><tr>';
+        $html .= '<td align="justify" style="font-size:xx-small">JURO QUE TODOS LOS DATOS DECLARADOS EN EL PRESENTE DOCUMENTO, A LA FECHA DEL FORMULARIO QUE FIGURAN, CORRESPONDEN A LA VERDAD. DE COMPROBARSE LA FALSEDAD DE ALGUNO DE ELLOS, SER&Eacute; SUJETO A LA SANCI&Oacute;N QUE ESTABLECE LA LEY. ME COMPROMETO EN CASO DE SER REQUERIDO, A PRESENTAR LA DOCUMENTACI&Oacute;N QUE SUSTENTE LO DECLARADO A EFECTO DE VERIFICACI&Oacute;N. EL CONTENIDO DE LA PRESENTE DECLARACI&Oacute;N ES DE EXCLUSIVA RESPONSABILIDAD DEL DECLARANTE.</td></tr></table>';
+
+        $html .= '<table align="center" border="0" cellpadding="1" cellspacing="10" width="100%">';
+        $html .= '<tr><td align="center" valign="top" style="height:20px;">&nbsp;</td></tr><tr>';
+        $html .= '<td align="center" valign="top" style="border-top:0.25pt solid #000; margin:0; padding:0; height:90px;"><b>FIRMA DEL CLIENTE/USUARIO</b><br /> C.I.: ..........................................</td>';
+        $html .= '<td></td>';
+        $html .= '<td align="center" valign="top" style="border-top:0.25pt solid #000; margin:0; padding:0; height:90px;"><b>FIRMA Y SELLO DEL FUNCIONARIO GAMBARTE BOLIVIA</b><br /></td>';
+        $html .= '</tr></table>';
+        $html .= '</div>';
+
+        return $html;
+    }
+
+    private function buildControlHtml($uf, $usuario, $agencia, $trabajador, string $tipoDocDesc, string $cargoDesc, string $fecha): string
+    {
+        $logoImg = $this->imgBase64('gmbsrl.png');
+        $e = fn($v) => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+
+        $fechaFmt = $fecha ? date('d/m/Y', strtotime($fecha)) : '';
+
+        $resultado = (($uf['encontrado_listas_control'] ?? 'N') === 'N')
+            ? 'No se encuentra en Listas'
+            : 'PEP (' . ($uf['stipo_pep'] ?? '') . ')';
+
+        $nombreUf   = trim(($uf['nombres'] ?? '') . ' ' . ($uf['ape_pat'] ?? '') . ' ' . ($uf['ape_mat'] ?? ''));
+        $nombreTrab = trim(($trabajador['nom_trab'] ?? '') . ' ' . ($trabajador['ape_pat_trab'] ?? '') . ' ' . ($trabajador['ap_mat_trab'] ?? ''));
+
+        $html  = '<div>';
+        $html .= '<table align="center" border="0" cellpadding="2" cellspacing="2" width="100%"><tr>';
+        $html .= '<td align="left" width="25%"><img src="' . $logoImg . '" width="160" /></td>';
+        $html .= '<td colspan="2" align="right"><h3>Usuario: ' . $e($usuario['login_usu'] ?? '') . '</h3></td></tr>';
+        $html .= '<tr style="text-align: center;"><td colspan="3" align="center" style="text-align: center;"><h2 style="text-align: center;">RESULTADO CONSULTA A LISTAS DE CONTROL</h2></td></tr>';
+        $html .= '<tr><td colspan="2" align="left"><b>Agencia/Oficina Consulta: </b>' . $e($agencia['descripcion'] ?? '') . '</td>';
+        $html .= '<td align="right"><b>Fecha:</b> ' . $e($fechaFmt) . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Tipo de Doc. de Ident.: </b>' . $e($tipoDocDesc) . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Nro. Doc. De Ident.: </b>' . $e($uf['num_doc_identidad'] ?? '') . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Nombres y Apellidos: </b>' . $e($nombreUf) . '</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Tipo de listas Consultadas: </b>PEP, OFAC, CSNU, Interpol</td></tr>';
+        $html .= '<tr><td colspan="3" style="text-align: left;"><b>Resultado de Consulta: "' . $e($resultado) . '" </b></td></tr>';
+        $html .= '</table>';
+
+        $html .= '<table align="center" border="0" cellpadding="1" cellspacing="30" width="100%">';
+        // Más espacio en blanco sobre la línea de firma para poder firmar.
+        $html .= '<tr><td align="center" valign="top" style="height:120px;">&nbsp;</td></tr><tr>';
+        $html .= '<td></td>';
+        $html .= '<td align="center" valign="top" style="border-top:0.25pt solid #000; margin:0; padding:0; height:100px;"><b>' . $e($nombreTrab) . '</b><br /><b>' . $e($cargoDesc) . '</b><br /><b>' . $e($agencia['descripcion'] ?? '') . '</b></td>';
+        $html .= '<td></td></tr></table>';
+        $html .= '</div>';
+
+        return $html;
     }
 
     // ===================================================================
@@ -330,6 +673,30 @@ class UifExporter
         );
     }
 
+    /**
+     * Resuelve una abreviatura de catálogo a su descripción completa, igual que
+     * el legacy `descripcion_abreviatura()`: las vistas v_pcc06 / v_pcc08 guardan
+     * estos campos (profesión, país, tipo de doc, ciudad, actividad, operación)
+     * como abreviaturas, no como texto ni como id.
+     */
+    private function descPorAbrev(string $table, $abrev): string
+    {
+        $abrev = trim((string) $abrev);
+        if ($abrev === '') return '';
+        $desc = (string) RawConnection::scalar(
+            "SELECT descripcion FROM {$table} WHERE abreviatura = :a LIMIT 1",
+            [':a' => $abrev]
+        );
+        // Si no hay coincidencia por abreviatura, se muestra el valor original.
+        return $desc !== '' ? $desc : $abrev;
+    }
+
+    /** Escapa un valor ya resuelto para insertarlo en el HTML. */
+    private function esc(string $value): string
+    {
+        return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+    }
+
     private function imgBase64(string $filename): string
     {
         $path = public_path("images/{$filename}");
@@ -343,9 +710,9 @@ class UifExporter
     //  PDF Rendering
     // ===================================================================
 
-    private function renderPdf(string $html, string $title): string
+    private function renderPdf(string $html, string $title, string $fontSize = '8pt'): string
     {
-        $page = $this->wrapHtml($html, $title, '8pt');
+        $page = $this->wrapHtml($html, $title, $fontSize);
         return $this->dompdfRender($page);
     }
 
@@ -462,14 +829,14 @@ class UifExporter
         $html .= '<tr><th colspan="6" style="text-align: left;"><b>DATOS DE USUARIO FINANCIERO(Persona Natural)</b></th></tr>';
         $html .= '<tr><th style="text-align: left;">Nombres</th><td style="text-align: left;">' . $this->v($pcc, 'nom_usu') . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Profesi&oacute;n:</th>';
-        $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'profesion') . '</td></tr>';
+        $html .= '<td colspan="2" style="text-align: left;">' . $this->esc($this->descPorAbrev('ocupacion', $pcc['profesion'] ?? '')) . '</td></tr>';
         $html .= '<tr><th style="text-align: left;">Apellido:</th><td style="text-align: left;">' . $this->v($pcc, 'pat_usu') . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Pa&iacute;s de residencia:</th>';
-        $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'pais_residencia') . '</td></tr>';
+        $html .= '<td colspan="2" style="text-align: left;">' . $this->esc($this->descPorAbrev('pais', $pcc['pais_usu'] ?? '')) . '</td></tr>';
         $html .= '<tr><th style="text-align: left;">Apellido Materno o Casada:</th><td style="text-align: left;">' . $this->v($pcc, 'mat_usu') . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Nacionalidad:</th>';
-        $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'pais_usu') . '</td></tr>';
-        $html .= '<tr><th style="text-align: left;">Tipo Documento:</th><td style="text-align: left;">' . $this->v($pcc, 'tipo_doc_usu') . '</td>';
+        $html .= '<td colspan="2" style="text-align: left;">' . $this->esc($this->descPorAbrev('pais', $pcc['pais_usu'] ?? '')) . '</td></tr>';
+        $html .= '<tr><th style="text-align: left;">Tipo Documento:</th><td style="text-align: left;">' . $this->esc($this->descPorAbrev('tipo_doc_identidad', $pcc['tipo_doc_usu'] ?? '')) . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Empresa de Trabajo:</th>';
         $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'lugar_trabajo') . '</td></tr>';
         $html .= '<tr><th style="text-align: left;">No. Identidad:</th><td style="text-align: left;">' . $this->v($pcc, 'doc_usu') . $this->v($pcc, 'ext_usu') . '</td>';
@@ -480,12 +847,12 @@ class UifExporter
         $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'dir_trab') . '</td></tr>';
 
         $html .= '<tr><th colspan="6" style="text-align: left;">Direccion Usuario Financiero: </th></tr>';
-        $html .= '<tr><th style="text-align: left;">Ciudad:</th><td style="text-align: left;">' . $this->v($pcc, 'ciudad_usu') . '</td>';
+        $html .= '<tr><th style="text-align: left;">Ciudad:</th><td style="text-align: left;">' . $this->esc($this->descPorAbrev('expedicion', $pcc['ciudad_usu'] ?? '')) . '</td>';
         $html .= '<th style="text-align: left;">Zona:</th><td style="text-align: left;" colspan="3">' . $this->v($pcc, 'zona_usu') . '</td></tr>';
         $html .= '<tr><th colspan="1" style="text-align: left;">Direcci&oacute;n: </th>';
         $html .= '<td colspan="5" style="text-align: left;">' . $this->v($pcc, 'dir_usu') . '</td></tr>';
         $html .= '<tr><th colspan="1" style="text-align: left;">Actividad Econ&oacute;mica: </th>';
-        $html .= '<td colspan="5" style="text-align: left;">' . $this->v($pcc, 'actividad_economica') . '</td></tr>';
+        $html .= '<td colspan="5" style="text-align: left;">' . $this->esc($this->descPorAbrev('actividad_economica', $pcc['actividad_economica'] ?? '')) . '</td></tr>';
 
         if (!$blank && $dineroSino == 2) {
             $selectPer = $cambio['select_per'] ?? 0;
@@ -537,7 +904,7 @@ class UifExporter
         $html .= '<tr><th colspan="6" style="text-align: left;"><b>DATOS DE LA OPERACI&Oacute;N QUE GENERA EL PCC</b></th></tr>';
         $html .= '<tr><th style="text-align: left;">Tipo: </th><td>UNICA</td>';
         $html .= '<th style="text-align: left;">Monto:</th><td align="center">' . $this->n($pcc, 'monto') . '</td></tr>';
-        $html .= '<tr><th style="text-align: left;">Operaci&oacute;n: </th><td style="text-align: left;">' . $this->v($pcc, 'operacion') . '</td>';
+        $html .= '<tr><th style="text-align: left;">Operaci&oacute;n: </th><td style="text-align: left;">' . $this->esc($this->descPorAbrev('operacion', $pcc['operacion'] ?? '')) . '</td>';
         $html .= '<th style="text-align: left;">Moneda Recibida:</th><td style="text-align: left;">' . $this->v($pcc, 'moneda_recibida') . '</td>';
         $html .= '<th style="text-align: left;">Moneda Cambio: </th><td style="text-align: left;">' . $this->v($pcc, 'moneda_cambio') . '</td></tr>';
         $html .= '<tr><th style="text-align: left;" colspan="1">Origen de los Recursos</th>';
@@ -619,14 +986,14 @@ class UifExporter
         $html .= '<tr><th colspan="6" style="text-align: left;"><b>DATOS DE USUARIO FINANCIERO(Persona Natural)</b></th></tr>';
         $html .= '<tr><th style="text-align: left;">Nombres</th><td style="text-align: left;">' . $this->v($pcc, 'nom_usu') . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Profesi&oacute;n:</th>';
-        $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'profesion') . '</td></tr>';
+        $html .= '<td colspan="2" style="text-align: left;">' . $this->esc($this->descPorAbrev('ocupacion', $pcc['profesion'] ?? '')) . '</td></tr>';
         $html .= '<tr><th style="text-align: left;">Apellido:</th><td style="text-align: left;">' . $this->v($pcc, 'pat_usu') . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Pa&iacute;s de residencia:</th>';
-        $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'pais_residencia') . '</td></tr>';
+        $html .= '<td colspan="2" style="text-align: left;">' . $this->esc($this->descPorAbrev('pais', $pcc['pais_usu'] ?? '')) . '</td></tr>';
         $html .= '<tr><th style="text-align: left;">Apellido Materno o Casada:</th><td style="text-align: left;">' . $this->v($pcc, 'mat_usu') . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Nacionalidad:</th>';
-        $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'pais_usu') . '</td></tr>';
-        $html .= '<tr><th style="text-align: left;">Tipo Documento:</th><td style="text-align: left;">' . $this->v($pcc, 'tipo_doc_usu') . '</td>';
+        $html .= '<td colspan="2" style="text-align: left;">' . $this->esc($this->descPorAbrev('pais', $pcc['pais_usu'] ?? '')) . '</td></tr>';
+        $html .= '<tr><th style="text-align: left;">Tipo Documento:</th><td style="text-align: left;">' . $this->esc($this->descPorAbrev('tipo_doc_identidad', $pcc['tipo_doc_usu'] ?? '')) . '</td>';
         $html .= '<th colspan="2" style="text-align: left;">Empresa de Trabajo:</th>';
         $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'lugar_trabajo') . '</td></tr>';
         $html .= '<tr><th style="text-align: left;">No. Identidad:</th><td style="text-align: left;">' . $this->v($pcc, 'doc_usu') . $this->v($pcc, 'ext_usu') . '</td>';
@@ -637,12 +1004,12 @@ class UifExporter
         $html .= '<td colspan="2" style="text-align: left;">' . $this->v($pcc, 'dir_trab') . '</td></tr>';
 
         $html .= '<tr><th colspan="6" style="text-align: left;">Direccion Usuario Financiero: </th></tr>';
-        $html .= '<tr><th style="text-align: left;">Ciudad:</th><td style="text-align: left;">' . $this->v($pcc, 'ciudad_usu') . '</td>';
+        $html .= '<tr><th style="text-align: left;">Ciudad:</th><td style="text-align: left;">' . $this->esc($this->descPorAbrev('expedicion', $pcc['ciudad_usu'] ?? '')) . '</td>';
         $html .= '<th style="text-align: left;">Zona:</th><td style="text-align: left;" colspan="3">' . $this->v($pcc, 'zona_usu') . '</td></tr>';
         $html .= '<tr><th colspan="1" style="text-align: left;">Direcci&oacute;n: </th>';
         $html .= '<td colspan="5" style="text-align: left;">' . $this->v($pcc, 'dir_usu') . '</td></tr>';
         $html .= '<tr><th colspan="1" style="text-align: left;">Actividad Econ&oacute;mica: </th>';
-        $html .= '<td colspan="5" style="text-align: left;">' . $this->v($pcc, 'actividad_economica') . '</td></tr>';
+        $html .= '<td colspan="5" style="text-align: left;">' . $this->esc($this->descPorAbrev('actividad_economica', $pcc['actividad_economica'] ?? '')) . '</td></tr>';
 
         if (!$blank && $dineroSino == 2) {
             $selectPer = $transaccion['select_per'] ?? 0;
@@ -693,19 +1060,15 @@ class UifExporter
 
         $html .= '<tr><th colspan="6" style="text-align: left;"><b>DATOS DE LA OPERACI&Oacute;N QUE GENERA EL PCC</b></th></tr>';
 
-        $codigoTrans = $prefix . ($transaccion['codigo'] ?? '');
-        $fechaField  = $operacion == 3 ? 'fec_crea_giro' : 'fec_crea_remesa';
-
+        // Estructura idéntica al legacy imprime_form_uif_08.php: Tipo|Monto,
+        // Operación ("Envio de " + operación por id) | Moneda (abreviatura cruda),
+        // País Orígen | País Destino (ambos resueltos por abreviatura).
         $html .= '<tr><th style="text-align: left;">Tipo: </th><td>UNICA</td>';
-        $html .= '<th style="text-align: left;">Codigo:</th><td align="center">' . htmlspecialchars($codigoTrans) . '</td></tr>';
-        $html .= '<tr><th style="text-align: left;">Operaci&oacute;n: </th><td style="text-align: left;">' . $this->v($pcc, 'operacion') . '</td>';
-        $html .= '<th style="text-align: left;">Pais Origen:</th><td style="text-align: left;">' . ($pcc['pais_origen'] ?? 'BOL') . '</td>';
-        $html .= '<th style="text-align: left;">Pais Destino: </th><td style="text-align: left;">' . htmlspecialchars($paisDestino) . '</td></tr>';
-        $html .= '<tr><th style="text-align: left;">Moneda Recibida: </th><td style="text-align: left;">' . $this->v($pcc, 'moneda_recibida') . '</td>';
-        $html .= '<th style="text-align: left;">Monto:</th><td style="text-align: left;">' . $this->n($transaccion, 'monto') . '</td>';
-        $html .= '<th style="text-align: left;">Fecha: </th><td style="text-align: left;">' . $this->v($transaccion, $fechaField) . '</td></tr>';
-        $html .= '<tr><th style="text-align: left;">Moneda Entregada: </th><td style="text-align: left;">' . $this->v($pcc, 'moneda_cambio') . '</td>';
-        $html .= '<th style="text-align: left;">Total BOB:</th><td style="text-align: left;">' . $this->n($transaccion, 'total_cambio') . '</td></tr>';
+        $html .= '<th style="text-align: left;">Monto:</th><td style="text-align: left;">' . $this->n($pcc, 'monto') . '</td></tr>';
+        $html .= '<tr><th style="text-align: left;">Operaci&oacute;n: </th><td style="text-align: left;">Envio de &nbsp;' . htmlspecialchars($operacionDesc) . '</td>';
+        $html .= '<th style="text-align: left;">Moneda:</th><td style="text-align: left;">' . $this->v($pcc, 'moneda') . '</td></tr>';
+        $html .= '<tr><th style="text-align: left;">Pa&iacute;s Orig&eacute;n: </th><td style="text-align: left;">' . $this->esc($this->descPorAbrev('pais', $pcc['pais_origen'] ?? '')) . '</td>';
+        $html .= '<th style="text-align: left;">Pa&iacute;s Destino:</th><td colspan="2" style="text-align: left;">' . $this->esc($this->descPorAbrev('pais', $paisDestino)) . '</td></tr>';
         $html .= '<tr><th style="text-align: left;" colspan="1">Origen de los Recursos</th>';
         $html .= '<td style="text-align: left;" colspan="5">' . $this->v($pcc, 'origen_dinero') . '</td></tr>';
         $html .= '<tr><th style="text-align: left;" colspan="1">Destino de los Recursos</th>';

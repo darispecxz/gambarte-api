@@ -4,6 +4,7 @@ namespace App\Modules\Cajero\Services;
 
 use App\Modules\Shared\Database\RawConnection as DB;
 use App\Modules\Facturacion\FacturacionService;
+use App\Modules\Facturacion\FacturacionPendienteService;
 use App\Modules\Cajero\Services\TripleOperacionService;
 
 class CajeroCambioService
@@ -254,6 +255,7 @@ class CajeroCambioService
         return DB::selectOne("
             SELECT c.*,
                 uf.nombres, uf.ape_pat, uf.ape_mat,
+                uf.imprimir_formulario, uf.imprimir_resultado_control,
                 m_rec.abreviatura AS moneda_recibida,
                 m_ent.abreviatura AS moneda_entregada,
                 a.descripcion AS agencia
@@ -616,10 +618,18 @@ class CajeroCambioService
                 }
             }
 
-            // 1c. INSERT usuario_financiero_complemento (si hay datos)
+            // 1c. UPSERT usuario_financiero_complemento (si hay datos)
+            //     El complemento es 1-a-1 con el cliente (índice único en
+            //     usuario_financiero_id). Un cliente recurrente ya tiene fila, así
+            //     que se refresca en vez de reinsertar (antes: 1062 Duplicate entry).
             if (!empty($complemento)) {
                 $this->registrarComplemento($idUsuarioFinanciero, $complemento, $fecRegOpe);
             }
+            $generoComplemento = !empty($complemento) && (bool) DB::scalar(
+                "SELECT COUNT(*) FROM usuario_financiero_complemento
+                  WHERE usuario_financiero_id = :id AND fecha_registro = :fecha",
+                [':id' => $idUsuarioFinanciero, ':fecha' => $fecRegOpe]
+            );
 
             // 2. INSERT saldo_caja — split por método de pago (efectivo vs QR/transferencia)
             $montoEfectivoBob = 0.0;
@@ -838,15 +848,34 @@ class CajeroCambioService
                 'num_doc_identidad'  => mb_strtoupper(trim($cliente['num_doc_identidad'] ?? '')),
             ];
 
-            $facturaData = $facturacionService->facturarCambio(
-                (int) $idCambio,
-                $idOperacion,
-                $idAgencia,
-                $loginUsuario,
-                $cambioData,
-                $clienteFacturacion,
-                $fecRegOpe
-            );
+            try {
+                $facturaData = $facturacionService->facturarCambio(
+                    (int) $idCambio,
+                    $idOperacion,
+                    $idAgencia,
+                    $loginUsuario,
+                    $cambioData,
+                    $clienteFacturacion,
+                    $fecRegOpe
+                );
+            } catch (\RuntimeException $e) {
+                (new FacturacionPendienteService())->encolarCambio(
+                    (int) $idCambio,
+                    $idOperacion,
+                    $idAgencia,
+                    $loginUsuario,
+                    $cambioData,
+                    $clienteFacturacion,
+                    $fecRegOpe,
+                    $e->getMessage()
+                );
+                $facturaData = [
+                    'numero_factura' => null,
+                    'estado' => 'PENDIENTE_CONFIGURACION',
+                    'pendiente' => true,
+                    'mensaje' => 'La operación fue registrada. La factura se emitirá al restablecerse la configuración fiscal.',
+                ];
+            }
 
             // 7. Asiento contable (o encolar en pos_asiento_pendiente si falla)
             // Resolver cuentas bancarias para partidas contables
@@ -900,6 +929,8 @@ class CajeroCambioService
                     'id_cambio'        => (int) $idCambio,
                     'id_operacion'     => $idOperacion,
                     'tipo_operacion'   => $idOperacion === 1 ? 'COMPRA' : 'VENTA',
+                    'imprimir_formulario'        => $generoComplemento ? 'S' : 'N',
+                    'imprimir_resultado_control' => $generoComplemento ? 'S' : 'N',
                     'mon_rec'          => $monRec,
                     'mon_ent'          => $monEnt,
                     'moneda_recibida'  => $monRecAbr,
@@ -1990,6 +2021,40 @@ class CajeroCambioService
                 :act_sec_con, :lugar_con, :cargo_con,
                 :ing_con, :exp_con, :fecha
             )
+            ON DUPLICATE KEY UPDATE
+                c_apellido_casada = VALUES(c_apellido_casada),
+                c_pais_residencia_id = VALUES(c_pais_residencia_id),
+                c_ciudad_residencia = VALUES(c_ciudad_residencia),
+                c_ingresos = VALUES(c_ingresos),
+                c_fecha_ingreso = VALUES(c_fecha_ingreso),
+                c_experiencia_trabajo = VALUES(c_experiencia_trabajo),
+                c_pep = VALUES(c_pep),
+                c_pep_stipo = VALUES(c_pep_stipo),
+                c_actividad_secundaria_id = VALUES(c_actividad_secundaria_id),
+                c_ingresos_actividad_secundaria = VALUES(c_ingresos_actividad_secundaria),
+                c_experiencia_actividad_secundaria = VALUES(c_experiencia_actividad_secundaria),
+                c_referencias_bancarias = VALUES(c_referencias_bancarias),
+                c_referencias_comerciales = VALUES(c_referencias_comerciales),
+                c_referencias_personales = VALUES(c_referencias_personales),
+                c_dependiente_estado_anterior = VALUES(c_dependiente_estado_anterior),
+                c_entidad_trabajo_anterior = VALUES(c_entidad_trabajo_anterior),
+                c_fecha_inicio_trabajo_anterior = VALUES(c_fecha_inicio_trabajo_anterior),
+                c_fecha_fin_trabajo_anterior = VALUES(c_fecha_fin_trabajo_anterior),
+                c_cargo_trabajo_anterior_id = VALUES(c_cargo_trabajo_anterior_id),
+                c_dependiente_estado_actual = VALUES(c_dependiente_estado_actual),
+                c_entidad_trabajo_actual = VALUES(c_entidad_trabajo_actual),
+                c_cargo_trabajo_actual_id = VALUES(c_cargo_trabajo_actual_id),
+                c_nombres_conyugue = VALUES(c_nombres_conyugue),
+                c_apellido_paterno_conyugue = VALUES(c_apellido_paterno_conyugue),
+                c_apellido_materno_conyugue = VALUES(c_apellido_materno_conyugue),
+                c_apellido_casada_conyugue = VALUES(c_apellido_casada_conyugue),
+                c_profesion_conyugue_id = VALUES(c_profesion_conyugue_id),
+                c_actividad_principal_conyugue_id = VALUES(c_actividad_principal_conyugue_id),
+                c_actividad_secundaria_conyugue_id = VALUES(c_actividad_secundaria_conyugue_id),
+                c_lugar_trabajo_conyugue = VALUES(c_lugar_trabajo_conyugue),
+                c_cargo_conyugue_id = VALUES(c_cargo_conyugue_id),
+                c_ingreso_mensual_conyugue = VALUES(c_ingreso_mensual_conyugue),
+                c_experiencia_trabajo_conyugue = VALUES(c_experiencia_trabajo_conyugue)
         ", [
             ':uf_id'         => $idUsuarioFinanciero,
             ':apellido_casada' => mb_strtoupper(trim($c['c_apellido_casada'] ?? '')),
@@ -2027,6 +2092,18 @@ class CajeroCambioService
             ':exp_con'       => mb_strtoupper(trim($c['c_experiencia_trabajo_conyugue'] ?? '')),
             ':fecha'         => $fecha,
         ]);
+
+        // Al capturar/actualizar la Debida Diligencia (complemento) se deben
+        // (re)generar los documentos regulatorios del cliente, igual que para un
+        // usuario nuevo y como el legacy (mostrarFormularioComplemento == 'S').
+        // Sin esto, un usuario recurrente que rehace la DD no obtiene el botón
+        // del Formulario Complemento ni del Resultado de Control.
+        DB::execute(
+            "UPDATE usuario_financiero
+                SET imprimir_formulario = 'S', imprimir_resultado_control = 'S'
+              WHERE id = :id",
+            [':id' => $idUsuarioFinanciero]
+        );
     }
 
     // ─── PDF Factura Cambio ──────────────────────────────────────────

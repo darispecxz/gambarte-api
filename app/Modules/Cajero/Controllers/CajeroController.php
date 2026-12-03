@@ -4,6 +4,7 @@ namespace App\Modules\Cajero\Controllers;
 
 use App\Modules\Cajero\Services\CajeroSessionService;
 use App\Modules\Cajero\Services\CajeroQueryService;
+use App\Modules\Cajero\Services\CajeroCajaReportService;
 use App\Modules\Shared\Http\ApiController;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -12,11 +13,13 @@ class CajeroController extends ApiController
 {
     private CajeroQueryService $query;
     private CajeroSessionService $session;
+    private CajeroCajaReportService $reports;
 
-    public function __construct(CajeroQueryService $query, CajeroSessionService $session)
+    public function __construct(CajeroQueryService $query, CajeroSessionService $session, CajeroCajaReportService $reports)
     {
         $this->query   = $query;
         $this->session = $session;
+        $this->reports = $reports;
     }
 
     private function claims(Request $request): array
@@ -68,12 +71,14 @@ class CajeroController extends ApiController
             return $this->error('Parámetro montos debe ser un array', 400);
         }
 
+        $uuid = trim((string) $request->input('uuid', ''));
         $result = $this->session->apertura(
             $codUsuario,
             $idAgencia,
             $idCaja,
             $montos,
-            $request->ip()
+            $request->ip(),
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
         );
 
         if (!$result['success']) {
@@ -91,6 +96,7 @@ class CajeroController extends ApiController
 
         $idCaja = (int) $request->input('id_caja');
         $montos = $request->input('montos', []);
+        $justificacion = (string) $request->input('justificacion_diferencia', '');
 
         if (!$idCaja) {
             return $this->error('Parámetro id_caja es requerido', 400);
@@ -99,12 +105,15 @@ class CajeroController extends ApiController
             return $this->error('Parámetro montos debe ser un array', 400);
         }
 
+        $uuid = trim((string) $request->input('uuid', ''));
         $result = $this->session->cierre(
             $codUsuario,
             $idAgencia,
             $idCaja,
             $montos,
-            $request->ip()
+            $request->ip(),
+            $justificacion,
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
         );
 
         if (!$result['success']) {
@@ -130,12 +139,14 @@ class CajeroController extends ApiController
             return $this->error('Parámetro montos debe ser un array', 400);
         }
 
+        $uuid = trim((string) $request->input('uuid', ''));
         $result = $this->session->cierreConApertura(
             $codUsuario,
             $idAgencia,
             $idCaja,
             $montos,
-            $request->ip()
+            $request->ip(),
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
         );
 
         if (!$result['success']) {
@@ -143,5 +154,15 @@ class CajeroController extends ApiController
         }
 
         return $this->ok($result['data'], $result['message']);
+    }
+
+    public function reporteCaja(Request $request, int $idCaja, string $tipo)
+    {
+        if (!in_array($tipo, ['apertura', 'cierre'], true)) return $this->error('Tipo de reporte inválido', 400);
+        $claims = $this->claims($request);
+        try {
+            $report = $this->reports->pdf($idCaja, $claims['user']['cod_usuario'], $claims['agencia']['id_agencia'], $tipo);
+            return response($report['binary'], 200, ['Content-Type'=>'application/pdf', 'Content-Disposition'=>'inline; filename="'.$report['filename'].'"']);
+        } catch (\RuntimeException $e) { return $this->error($e->getMessage(), 422); }
     }
 }

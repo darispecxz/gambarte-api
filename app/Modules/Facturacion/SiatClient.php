@@ -9,7 +9,7 @@ class SiatClient
 
     public function __construct(?string $baseUrl = null, int $timeout = 10)
     {
-        $this->baseUrl = rtrim($baseUrl ?? env('SIAT_BASE_URL', 'http://localhost:8080/api'), '/');
+        $this->baseUrl = rtrim($baseUrl ?? config('siat.base_url'), '/');
         $this->timeout = $timeout;
     }
 
@@ -38,6 +38,9 @@ class SiatClient
             CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
             CURLOPT_CONNECTTIMEOUT => $this->timeout,
             CURLOPT_TIMEOUT        => $this->timeout + 5,
+            // The SIAT service is reached directly. Prevent inherited local
+            // proxy variables from routing this private endpoint elsewhere.
+            CURLOPT_PROXY          => '',
             CURLOPT_RETURNTRANSFER => true,
         ]);
 
@@ -71,6 +74,7 @@ class SiatClient
             CURLOPT_URL            => $this->baseUrl . $path,
             CURLOPT_CONNECTTIMEOUT => $this->timeout,
             CURLOPT_TIMEOUT        => $this->timeout + 5,
+            CURLOPT_PROXY          => '',
             CURLOPT_RETURNTRANSFER => true,
         ]);
 

@@ -8,15 +8,18 @@ class CajeroSessionService
 {
     private CajeroQueryService $query;
     private CajeroBalanceService $balance;
+    private CajeroIncidenciaService $incidencias;
 
-    public function __construct(CajeroQueryService $query, CajeroBalanceService $balance)
+    public function __construct(CajeroQueryService $query, CajeroBalanceService $balance, CajeroIncidenciaService $incidencias)
     {
         $this->query = $query;
         $this->balance = $balance;
+        $this->incidencias = $incidencias;
     }
 
-    public function apertura(int $codUsuario, int $idAgencia, int $idCaja, array $montos, string $ip): array
+    public function apertura(int $codUsuario, int $idAgencia, int $idCaja, array $montos, string $ip, ?string $uuid = null): array
     {
+        if ($uuid && ($r = $this->replay($uuid))) return $r;
         $fecha = date('Y-m-d');
 
         $caja = DB::selectOne(
@@ -44,7 +47,7 @@ class CajeroSessionService
             return ['success' => false, 'message' => "El monto de apertura ($saldoApertura) es menor al mínimo permitido ({$caja['minimo']})"];
         }
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
 
         return DB::transaction(function () use ($idCaja, $caja, $saldoApertura, $montos, $fecha, $idAgencia, $codUsuario, $ip, $uuid) {
             // Bloqueamos la bóveda durante la lectura y el descuento para que
@@ -111,8 +114,9 @@ class CajeroSessionService
         });
     }
 
-    public function cierre(int $codUsuario, int $idAgencia, int $idCaja, array $montos, string $ip): array
+    public function cierre(int $codUsuario, int $idAgencia, int $idCaja, array $montos, string $ip, string $justificacion = '', ?string $uuid = null): array
     {
+        if ($uuid && ($r = $this->replay($uuid))) return $r;
         $fecha = date('Y-m-d');
 
         $caja = DB::selectOne(
@@ -143,13 +147,15 @@ class CajeroSessionService
 
         $saldoEsperado = $this->query->saldoActual($idCaja, $fecha);
         $diferencia = round($saldoCierre - $saldoEsperado, 4);
+        try { $this->incidencias->registrar($idCaja, $idAgencia, $codUsuario, $diferencia, $justificacion); }
+        catch (\RuntimeException $e) { return ['success'=>false,'message'=>$e->getMessage()]; }
 
         $boveda = DB::selectOne(
             "SELECT * FROM boveda WHERE id_agencia = :ag AND id_moneda = :mon",
             [':ag' => $caja['id_agencia'], ':mon' => $caja['id_moneda']]
         );
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
 
         return DB::transaction(function () use ($idCaja, $caja, $boveda, $saldoCierre, $saldoEsperado, $diferencia, $montos, $fecha, $idAgencia, $codUsuario, $ip, $uuid) {
             DB::execute(
@@ -187,8 +193,9 @@ class CajeroSessionService
         });
     }
 
-    public function cierreConApertura(int $codUsuario, int $idAgencia, int $idCaja, array $montos, string $ip): array
+    public function cierreConApertura(int $codUsuario, int $idAgencia, int $idCaja, array $montos, string $ip, ?string $uuid = null): array
     {
+        if ($uuid && ($r = $this->replay($uuid))) return $r;
         $fecha = date('Y-m-d');
 
         $caja = DB::selectOne(
@@ -214,7 +221,7 @@ class CajeroSessionService
             [':ag' => $caja['id_agencia'], ':mon' => $caja['id_moneda']]
         );
 
-        $uuid = $this->uuid();
+        $uuid = $uuid ?: $this->uuid();
 
         return DB::transaction(function () use ($idCaja, $caja, $boveda, $saldoCierre, $montos, $fecha, $idAgencia, $codUsuario, $ip, $uuid) {
             DB::execute(
@@ -323,6 +330,35 @@ class CajeroSessionService
              VALUES (:uuid, :tipo, :caja, :bov, :usr, :ag, :mon, :monto, :ip)",
             [':uuid' => $uuid, ':tipo' => $tipo, ':caja' => $idCaja, ':bov' => $idBoveda, ':usr' => $codUsuario, ':ag' => $idAgencia, ':mon' => $idMoneda, ':monto' => $monto, ':ip' => $ip]
         );
+    }
+
+    /** Replay idempotente de apertura/cierre: si el uuid ya existe, no se re-ejecuta. */
+    private function replay(string $uuid): ?array
+    {
+        if ($uuid === '') return null;
+        $row = DB::selectOne(
+            "SELECT uuid, tipo_operacion, monto_total, estado, created_at
+             FROM pos_operacion_log WHERE uuid = :u LIMIT 1",
+            [':u' => $uuid]
+        );
+        if (!$row) return null;
+        return [
+            'success' => true,
+            'message' => 'Operación ya procesada (reintento).',
+            'data'    => [
+                'uuid'   => $row['uuid'],
+                'tipo'   => $row['tipo_operacion'],
+                'monto'  => (float) $row['monto_total'],
+                'estado' => $row['estado'],
+                'fecha'  => $row['created_at'],
+                'replay' => true,
+            ],
+        ];
+    }
+
+    public static function esUuidValido(string $uuid): bool
+    {
+        return (bool) preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $uuid);
     }
 
     private function uuid(): string
