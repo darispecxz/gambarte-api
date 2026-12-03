@@ -40,10 +40,8 @@ class CajeroRemesaService
         return filter_var(env('CHILE_SYNC_PAUSADO', true), FILTER_VALIDATE_BOOLEAN);
     }
 
-    private const PARAM_MONTO_MAX_REMESA = 'monto_maximo_remesa';
     private const PARAM_COTIZACION_VALIDEZ_HORAS = 'cotizacion_remesa_validez_horas';
     private const DEFAULT_COTIZACION_VALIDEZ_HORAS = 4;
-    private const DEFAULT_MONTO_MAX_REMESA = 50000;
 
     private const SUBCUENTA_REMESA_POR_PAGAR = '24401202';
     private const SUBCUENTA_REMESA_INT_ME = '24401202';
@@ -1391,10 +1389,6 @@ class CajeroRemesaService
             return ['success' => false, 'message' => 'No tiene ninguna caja abierta. Abra una caja antes de operar.'];
         }
 
-        $montoMax = $this->getParametro(self::PARAM_MONTO_MAX_REMESA) ?: self::DEFAULT_MONTO_MAX_REMESA;
-        if ($monto > $montoMax) {
-            return ['success' => false, 'message' => "El monto excede el límite permitido ({$montoMax}). Contacte a su supervisor."];
-        }
         $tipoCambio = (float) $operacion['tipo_cambio'];
         $totalCambio = (float) $operacion['total_cambio'];
         $idDestino = (int) $operacion['id_destino'];
