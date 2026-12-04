@@ -42,7 +42,7 @@ class CajeroQueryService
 
         // Carga en lote (número constante de consultas, sin N+1):
         $ids      = array_map(static fn ($c) => (int) $c['id_caja'], $cajas);
-        $arqueos  = $this->arqueosHoyCajaLote($ids, $hoy);        // apertura/cierre del día por caja
+        $sesiones = $this->sesionesHoyLote($ids, $hoy);           // sesión del día por caja (pos_sesion_caja)
         $saldos   = $this->balance->saldoCajaLote($ids, $hoy);    // saldo disponible por caja
 
         // Bóveda disponible por moneda (solo si hay alguna bóveda abierta hoy).
@@ -80,7 +80,7 @@ class CajeroQueryService
             $idc = (int) $caja['id_caja'];
 
             $caja['saldo_actual'] = $saldos[$idc] ?? 0.0;
-            $caja['sesion_hoy']   = $this->sesionDesde($arqueos[$idc]['A'] ?? null, $arqueos[$idc]['C'] ?? null);
+            $caja['sesion_hoy']   = $this->sesionDesdePos($sesiones[$idc] ?? null);
 
             $bovedaDisponible = null;
             if ($bovedaAbierta) {
@@ -106,7 +106,7 @@ class CajeroQueryService
      *
      * @param int[] $ids
      */
-    private function arqueosHoyCajaLote(array $ids, string $fecha): array
+    private function sesionesHoyLote(array $ids, string $fecha): array
     {
         $ids = array_values(array_unique(array_map('intval', $ids)));
         if (!$ids) {
@@ -114,7 +114,7 @@ class CajeroQueryService
         }
 
         $ph = [];
-        $params = [':a' => 'A', ':c' => 'C', ':fecha' => $fecha];
+        $params = [':fecha' => $fecha];
         foreach ($ids as $i => $v) {
             $k = ":id{$i}";
             $ph[] = $k;
@@ -122,47 +122,46 @@ class CajeroQueryService
         }
 
         $rows = DB::select(
-            "SELECT id_caja, conciliacion, saldo, fec_crea_saldo
-               FROM saldo_caja
+            "SELECT id_caja, estado, saldo_apertura, hora_apertura, saldo_cierre, hora_cierre
+               FROM pos_sesion_caja
               WHERE id_caja IN (" . implode(', ', $ph) . ")
-                AND conciliacion IN (:a, :c)
-                AND DATE(fec_crea_saldo) = :fecha
-              ORDER BY fec_crea_saldo ASC",
+                AND fecha = :fecha
+              ORDER BY id ASC",
             $params
         );
 
         $out = [];
         foreach ($rows as $r) {
-            // ASC + sobrescritura → gana la fila más reciente por (caja, tipo).
-            $out[(int) $r['id_caja']][$r['conciliacion']] = $r;
+            // ASC + sobrescritura → gana la sesión más reciente por caja.
+            $out[(int) $r['id_caja']] = $r;
         }
         return $out;
     }
 
     /**
-     * Construye el estado de sesión del día a partir de las filas de apertura y
-     * cierre ya cargadas. Mismo contrato que {@see sesionHoy()}.
+     * Construye el estado de sesión del día a partir de la fila de
+     * `pos_sesion_caja`. El cierre actualiza esa fila a estado 'cerrada'.
      */
-    private function sesionDesde(?array $apertura, ?array $cierre): array
+    private function sesionDesdePos(?array $sesion): array
     {
-        if (!$apertura) {
+        if (!$sesion) {
             return ['estado' => 'sin_abrir'];
         }
 
-        if ($cierre) {
+        if ($sesion['estado'] === 'cerrada') {
             return [
                 'estado'         => 'cerrada',
-                'saldo_apertura' => (float) $apertura['saldo'],
-                'hora_apertura'  => $apertura['fec_crea_saldo'],
-                'saldo_cierre'   => (float) $cierre['saldo'],
-                'hora_cierre'    => $cierre['fec_crea_saldo'],
+                'saldo_apertura' => (float) $sesion['saldo_apertura'],
+                'hora_apertura'  => $sesion['hora_apertura'],
+                'saldo_cierre'   => (float) $sesion['saldo_cierre'],
+                'hora_cierre'    => $sesion['hora_cierre'],
             ];
         }
 
         return [
             'estado'         => 'abierta',
-            'saldo_apertura' => (float) $apertura['saldo'],
-            'hora_apertura'  => $apertura['fec_crea_saldo'],
+            'saldo_apertura' => (float) $sesion['saldo_apertura'],
+            'hora_apertura'  => $sesion['hora_apertura'],
         ];
     }
 
@@ -249,41 +248,16 @@ class CajeroQueryService
 
     private function sesionHoy(int $idCaja, string $fecha): ?array
     {
-        $apertura = DB::selectOne(
-            "SELECT saldo, fec_crea_saldo
-             FROM saldo_caja
-             WHERE id_caja = :id AND conciliacion = 'A' AND DATE(fec_crea_saldo) = :fecha
+        $sesion = DB::selectOne(
+            "SELECT estado, saldo_apertura, hora_apertura, saldo_cierre, hora_cierre
+             FROM pos_sesion_caja
+             WHERE id_caja = :id AND fecha = :fecha
+             ORDER BY id DESC
              LIMIT 1",
             [':id' => $idCaja, ':fecha' => $fecha]
         );
 
-        $cierre = DB::selectOne(
-            "SELECT saldo, fec_crea_saldo
-             FROM saldo_caja
-             WHERE id_caja = :id AND conciliacion = 'C' AND DATE(fec_crea_saldo) = :fecha
-             LIMIT 1",
-            [':id' => $idCaja, ':fecha' => $fecha]
-        );
-
-        if (!$apertura) {
-            return ['estado' => 'sin_abrir'];
-        }
-
-        if ($cierre) {
-            return [
-                'estado'         => 'cerrada',
-                'saldo_apertura' => (float) $apertura['saldo'],
-                'hora_apertura'  => $apertura['fec_crea_saldo'],
-                'saldo_cierre'   => (float) $cierre['saldo'],
-                'hora_cierre'    => $cierre['fec_crea_saldo'],
-            ];
-        }
-
-        return [
-            'estado'         => 'abierta',
-            'saldo_apertura' => (float) $apertura['saldo'],
-            'hora_apertura'  => $apertura['fec_crea_saldo'],
-        ];
+        return $this->sesionDesdePos($sesion);
     }
 
     private function isBovedaAbierta(int $idAgencia): bool
