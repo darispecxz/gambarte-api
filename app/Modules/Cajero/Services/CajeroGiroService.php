@@ -1701,12 +1701,10 @@ class CajeroGiroService
                 DB::execute("
                     INSERT INTO co_asientos (
                         codejercicio, codplanasiento, concepto, documento, editable,
-                        fecha, idasiento, idconcepto, importe, numero, tipodocumento,
-                        cod_usuario, fecha_trans, origen
+                        fecha, idasiento, idconcepto, importe, numero, tipodocumento
                     ) VALUES (
                         :ej, NULL, :concepto, '', 0,
-                        :fecha, '', :idconcepto, 0, :numero, 'EC-EG',
-                        'CGR', :fecha_t, 'POS'
+                        :fecha, '', :idconcepto, 0, :numero, 'EC-EG'
                     )
                 ", [
                     ':ej'         => $codejercicio,
@@ -1714,7 +1712,6 @@ class CajeroGiroService
                     ':fecha'      => $fechaAsiento,
                     ':idconcepto' => $codAgencia,
                     ':numero'     => $sigue,
-                    ':fecha_t'    => $fecha,
                 ], 'conta');
 
                 $idasiento = DB::lastInsertId('conta');
@@ -1810,16 +1807,14 @@ class CajeroGiroService
                 DB::execute("
                     INSERT INTO co_asientos (
                         codejercicio, codplanasiento, concepto, documento, editable,
-                        fecha, idasiento, idconcepto, importe, numero, tipodocumento,
-                        cod_usuario, fecha_trans, origen
+                        fecha, idasiento, idconcepto, importe, numero, tipodocumento
                     ) VALUES (
                         :ej, NULL, :concepto, '', 0,
-                        :fecha, '', :idconcepto, 0, :numero, 'SC-PG',
-                        'CGR', :fecha_t, 'POS'
+                        :fecha, '', :idconcepto, 0, :numero, 'SC-PG'
                     )
                 ", [
                     ':ej' => $codejercicio, ':concepto' => $glosa, ':fecha' => $fechaAsiento,
-                    ':idconcepto' => $codAgencia, ':numero' => $sigue, ':fecha_t' => $fecha,
+                    ':idconcepto' => $codAgencia, ':numero' => $sigue,
                 ], 'conta');
 
                 $idasiento = DB::lastInsertId('conta');
@@ -1847,16 +1842,14 @@ class CajeroGiroService
                 DB::execute("
                     INSERT INTO co_asientos (
                         codejercicio, codplanasiento, concepto, documento, editable,
-                        fecha, idasiento, idconcepto, importe, numero, tipodocumento,
-                        cod_usuario, fecha_trans, origen
+                        fecha, idasiento, idconcepto, importe, numero, tipodocumento
                     ) VALUES (
                         :ej, NULL, :concepto, '', 0,
-                        :fecha, '', :idconcepto, 0, :numero, 'SC-DG',
-                        'CGR', :fecha_t, 'POS'
+                        :fecha, '', :idconcepto, 0, :numero, 'SC-DG'
                     )
                 ", [
                     ':ej' => $codejercicio, ':concepto' => $glosa, ':fecha' => $fechaAsiento,
-                    ':idconcepto' => $codAgencia, ':numero' => $sigue, ':fecha_t' => $fecha,
+                    ':idconcepto' => $codAgencia, ':numero' => $sigue,
                 ], 'conta');
 
                 $idasiento = DB::lastInsertId('conta');

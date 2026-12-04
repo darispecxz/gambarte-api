@@ -19,12 +19,44 @@ class CajeroCajaReportService
             LEFT JOIN usuario u ON u.cod_usuario=s.cod_usuario LEFT JOIN trabajador t ON t.cod_trab=u.cod_trab
             WHERE s.id_caja=:c AND s.cod_usuario=:u AND s.id_agencia=:a AND s.fecha=CURDATE() LIMIT 1",
             [':c'=>$idCaja, ':u'=>$usuario, ':a'=>$agencia]);
+        // Las cajas abiertas antes de incorporar pos_sesion_caja aún tienen el
+        // arqueo de apertura en saldo_caja. El panel las reconoce como abiertas,
+        // por lo que el reporte también debe poder respaldarlas.
+        $sesionLegacy = false;
+        if (!$sesion && $tipo === 'apertura') {
+            $sesion = DB::selectOne("SELECT c.id_caja, c.num_caja, c.id_moneda, c.id_agencia,
+                    :usuario AS cod_usuario, DATE(sc.fec_crea_saldo) AS fecha, 'abierta' AS estado,
+                    sc.saldo AS saldo_apertura, NULL AS saldo_cierre, NULL AS saldo_esperado,
+                    NULL AS diferencia, sc.fec_crea_saldo AS hora_apertura, NULL AS hora_cierre,
+                    m.abreviatura moneda, a.descripcion agencia,
+                    TRIM(CONCAT(COALESCE(t.nom_trab, ''), ' ', COALESCE(t.ape_pat_trab, ''), ' ', COALESCE(t.ape_mat_trab, ''))) cajero_nombre
+                FROM saldo_caja sc
+                JOIN caja c ON c.id_caja=sc.id_caja
+                JOIN moneda m ON m.id_moneda=c.id_moneda
+                JOIN agencia a ON a.id_agencia=c.id_agencia
+                LEFT JOIN usuario u ON u.cod_usuario=:u
+                LEFT JOIN trabajador t ON t.cod_trab=u.cod_trab
+                WHERE sc.id_caja=:c AND c.id_agencia=:a
+                  AND sc.conciliacion='A' AND DATE(sc.fec_crea_saldo)=CURDATE()
+                ORDER BY sc.fec_crea_saldo DESC LIMIT 1",
+                [':c'=>$idCaja, ':u'=>$usuario, ':usuario'=>$usuario, ':a'=>$agencia]);
+            $sesionLegacy = (bool) $sesion;
+        }
         if (!$sesion) throw new \RuntimeException('No existe una sesión de caja para la fecha actual.');
         if ($tipo === 'cierre' && $sesion['estado'] !== 'cerrada') throw new \RuntimeException('La caja aún no fue cerrada.');
-        $sesionesMoneda = DB::select("SELECT m.abreviatura moneda, s.saldo_apertura, s.saldo_cierre, s.saldo_esperado, s.diferencia
-            FROM pos_sesion_caja s JOIN caja c ON c.id_caja=s.id_caja JOIN moneda m ON m.id_moneda=s.id_moneda
-            WHERE c.num_caja=:n AND s.cod_usuario=:u AND s.id_agencia=:a AND s.fecha=CURDATE()
-            ORDER BY m.abreviatura", [':n'=>$sesion['num_caja'], ':u'=>$usuario, ':a'=>$agencia]);
+        $sesionesMoneda = $sesionLegacy
+            ? DB::select("SELECT m.abreviatura moneda, sc.saldo AS saldo_apertura,
+                    NULL AS saldo_cierre, NULL AS saldo_esperado, NULL AS diferencia
+                FROM saldo_caja sc
+                JOIN caja c ON c.id_caja=sc.id_caja
+                JOIN moneda m ON m.id_moneda=c.id_moneda
+                WHERE c.num_caja=:n AND c.cod_usuario=:u AND c.id_agencia=:a
+                  AND sc.conciliacion='A' AND DATE(sc.fec_crea_saldo)=CURDATE()
+                ORDER BY m.abreviatura", [':n'=>$sesion['num_caja'], ':u'=>$usuario, ':a'=>$agencia])
+            : DB::select("SELECT m.abreviatura moneda, s.saldo_apertura, s.saldo_cierre, s.saldo_esperado, s.diferencia
+                FROM pos_sesion_caja s JOIN caja c ON c.id_caja=s.id_caja JOIN moneda m ON m.id_moneda=s.id_moneda
+                WHERE c.num_caja=:n AND s.cod_usuario=:u AND s.id_agencia=:a AND s.fecha=CURDATE()
+                ORDER BY m.abreviatura", [':n'=>$sesion['num_caja'], ':u'=>$usuario, ':a'=>$agencia]);
 
         $rows = DB::select("SELECT m.abreviatura moneda, co.valor, tc.descripcion tipo_corte, ag.descripcion agrupacion, ar.cantidad,
             (co.valor * atc.cantidad * ar.cantidad) subtotal

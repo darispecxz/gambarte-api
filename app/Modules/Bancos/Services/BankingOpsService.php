@@ -1325,12 +1325,12 @@ class BankingOpsService
 
             DB::execute("
                 INSERT INTO co_asientos
-                    (codejercicio, concepto, editable, fecha, idconcepto, importe, numero, tipodocumento, cod_usuario, fecha_trans)
-                VALUES (:ej, :glosa, 0, :fecha, '000', :importe, :num, 'T', :usr, NOW())
+                    (codejercicio, concepto, editable, fecha, idconcepto, importe, numero, tipodocumento)
+                VALUES (:ej, :glosa, 0, :fecha, '000', :importe, :num, 'T')
             ", [
                 ':ej' => $asiento['codejercicio'], ':glosa' => $asiento['concepto'],
                 ':fecha' => $asiento['fecha'], ':importe' => $asiento['importe'],
-                ':num' => $numero, ':usr' => 'pos',
+                ':num' => $numero,
             ], 'conta');
 
             $idasiento = (int) DB::scalar("SELECT LAST_INSERT_ID()", [], 'conta');
@@ -1398,9 +1398,9 @@ class BankingOpsService
         DB::execute("
             INSERT INTO co_partidas
                 (idasiento, idsubcuenta, codsubcuenta, concepto, debe, debeme, haber, haberme,
-                 iva, recargo, tasaconv, punteada, cod_usuario, fecha_trans, baseimponible, idconcepto)
+                 iva, recargo, tasaconv, punteada, baseimponible, idconcepto)
             VALUES (:ida, :idsub, :cod, '', :debe, :debeme, :haber, :haberme,
-                    0, 0, 1, 0, 'pos', NOW(), 0, '000')
+                    0, 0, 1, 0, 0, '000')
         ", [
             ':ida' => $idasiento, ':idsub' => (int) $p['idsubcuenta'], ':cod' => $p['codsubcuenta'],
             ':debe' => $p['debe'], ':debeme' => $p['debe'],
