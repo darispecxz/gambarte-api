@@ -512,11 +512,14 @@ class CajeroGiroService
             if ($complemento) {
                 $this->registrarComplemento($idUsuarioFinanciero, $complemento, $fecRegOpe);
             }
-            $generoComplemento = !empty($complemento) && (bool) DB::scalar(
-                "SELECT COUNT(*) FROM usuario_financiero_complemento
-                  WHERE usuario_financiero_id = :id AND fecha_registro = :fecha",
-                [':id' => $idUsuarioFinanciero, ':fecha' => $fecRegOpe]
-            );
+            // Formulario y Resultado de Control según las banderas del cliente
+            // (mecanismo del legacy; 'S' al registrar, se consumen al imprimir).
+            // Ver CajeroCambioService para el detalle.
+            $ufDocFlags = DB::selectOne(
+                "SELECT imprimir_formulario, imprimir_resultado_control
+                   FROM usuario_financiero WHERE id = :id",
+                [':id' => $idUsuarioFinanciero]
+            ) ?: [];
 
             // 2. Upsert destinatario
             $idDestinatario = $this->upsertDestinatarioGiro($cliente, $destinatario, $fecRegOpe);
@@ -885,8 +888,8 @@ class CajeroGiroService
                     'id_giro'              => (int) $idGiro,
                     'id_operacion'         => self::ID_OPERACION_GIRO,
                     'impresion_pcc08'            => $impresionPcc08,
-                    'imprimir_formulario'        => $generoComplemento ? 'S' : 'N',
-                    'imprimir_resultado_control' => $generoComplemento ? 'S' : 'N',
+                    'imprimir_formulario'        => ($ufDocFlags['imprimir_formulario'] ?? 'N') === 'S' ? 'S' : 'N',
+                    'imprimir_resultado_control' => ($ufDocFlags['imprimir_resultado_control'] ?? 'N') === 'S' ? 'S' : 'N',
                     'codigo'               => $codigo,
                     'correlativo_agencia'  => $correlativoAgencia,
                     'correlativo_destino'  => $correlativoDestino,
