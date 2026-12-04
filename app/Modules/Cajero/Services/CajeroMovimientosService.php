@@ -211,15 +211,7 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => 'Las cajas deben ser de la misma moneda'];
         }
 
-        $destinoAbierta = DB::selectOne(
-            "SELECT 1 FROM saldo_caja WHERE id_caja = :id AND conciliacion = 'A' AND DATE(fec_crea_saldo) = CURDATE() LIMIT 1",
-            [':id' => $idCajaDestino]
-        );
-        $destinoCerrada = DB::selectOne(
-            "SELECT 1 FROM saldo_caja WHERE id_caja = :id AND conciliacion = 'C' AND DATE(fec_crea_saldo) = CURDATE() LIMIT 1",
-            [':id' => $idCajaDestino]
-        );
-        if (!$destinoAbierta || $destinoCerrada) {
+        if (!$this->cajaAbiertaHoy($idCajaDestino)) {
             return ['success' => false, 'message' => 'La caja destino no está abierta hoy'];
         }
 
@@ -997,24 +989,18 @@ class CajeroMovimientosService
      */
     public function cajasDestinoTraspaso(int $codUsuario, int $idAgencia, int $idMoneda): array
     {
+        // Abiertas según `pos_sesion_caja` (fuente única, igual que Cambio/Giro y
+        // el destino de bóvedas). El join a la sesión 'abierta' de hoy garantiza
+        // que sólo aparezcan cajas realmente abiertas.
         return DB::select("
             SELECT c.id_caja, c.num_caja, c.id_moneda, m.abreviatura AS moneda,
                    u.nombre, u.apellido, CONCAT(u.nombre, ' ', u.apellido) AS cajero
-            FROM caja c
+            FROM pos_sesion_caja s
+            JOIN caja c   ON c.id_caja = s.id_caja AND c.estado = 'A' AND c.id_tipo_unidad = 2
             JOIN moneda m ON m.id_moneda = c.id_moneda
             JOIN usuario u ON u.cod_usuario = c.cod_usuario
-            WHERE c.id_agencia = :ag AND c.id_moneda = :mon AND c.estado = 'A'
-              AND c.id_tipo_unidad = 2 AND c.cod_usuario != :usr
-              AND EXISTS (
-                  SELECT 1 FROM saldo_caja sc
-                  WHERE sc.id_caja = c.id_caja AND sc.conciliacion = 'A'
-                    AND DATE(sc.fec_crea_saldo) = CURDATE()
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM saldo_caja sc2
-                  WHERE sc2.id_caja = c.id_caja AND sc2.conciliacion = 'C'
-                    AND DATE(sc2.fec_crea_saldo) = CURDATE()
-              )
+            WHERE s.fecha = CURDATE() AND s.estado = 'abierta'
+              AND c.id_agencia = :ag AND c.id_moneda = :mon AND c.cod_usuario != :usr
             ORDER BY c.num_caja
         ", [':ag' => $idAgencia, ':mon' => $idMoneda, ':usr' => $codUsuario]);
     }
@@ -1562,24 +1548,25 @@ class CajeroMovimientosService
             return ['success' => false, 'message' => 'Caja no encontrada o no pertenece al usuario'];
         }
 
-        $fecha = date('Y-m-d');
-        $apertura = DB::selectOne(
-            "SELECT 1 FROM saldo_caja WHERE id_caja = :id AND conciliacion = 'A' AND DATE(fec_crea_saldo) = :f LIMIT 1",
-            [':id' => $idCaja, ':f' => $fecha]
-        );
-        if (!$apertura) {
+        if (!$this->cajaAbiertaHoy($idCaja)) {
             return ['success' => false, 'message' => 'La caja no está abierta hoy'];
         }
 
-        $cierre = DB::selectOne(
-            "SELECT 1 FROM saldo_caja WHERE id_caja = :id AND conciliacion = 'C' AND DATE(fec_crea_saldo) = :f LIMIT 1",
-            [':id' => $idCaja, ':f' => $fecha]
-        );
-        if ($cierre) {
-            return ['success' => false, 'message' => 'La caja ya fue cerrada hoy'];
-        }
-
         return ['success' => true, 'caja' => $caja];
+    }
+
+    /**
+     * ¿La caja está abierta hoy? Fuente única: `pos_sesion_caja` (igual que los
+     * guards de Cambio y Giro). El cierre actualiza la sesión a 'cerrada', por lo
+     * que una sesión 'abierta' de hoy basta. NO se usa el arqueo `saldo_caja`
+     * 'A'/'C': las aperturas en bloque sólo crean la sesión, no ese arqueo.
+     */
+    private function cajaAbiertaHoy(int $idCaja): bool
+    {
+        return (bool) DB::selectOne(
+            "SELECT 1 FROM pos_sesion_caja WHERE id_caja = :id AND fecha = CURDATE() AND estado = 'abierta' LIMIT 1",
+            [':id' => $idCaja]
+        );
     }
 
     private function getBoveda(int $idAgencia, int $idMoneda): ?array
