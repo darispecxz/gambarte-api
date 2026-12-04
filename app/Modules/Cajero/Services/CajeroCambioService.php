@@ -1008,9 +1008,10 @@ class CajeroCambioService
         $tipodocumento = $idOperacion === 1 ? 'SC-CME' : 'EC-VME';
         $glosa = mb_strtoupper("{$clienteNombre} POR {$tipoOperacionDesc} DE {$divisa} {$montoGlosa} CON FACTURA #{$numeroFactura} EN BASE A COTIZACION OFICIAL SEGUN BCB, EN {$agenciaDesc}");
 
+        // Numeración por (ejercicio, tipo de documento, agencia), igual que el legacy.
         $sigue = (int) DB::scalar(
-            "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej",
-            [':ej' => $codejercicio], 'conta'
+            "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej AND tipodocumento = :td AND idconcepto = :ag",
+            [':ej' => $codejercicio, ':td' => $tipodocumento, ':ag' => $codAgencia], 'conta'
         ) + 1;
 
         try {
