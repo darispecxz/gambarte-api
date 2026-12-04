@@ -619,11 +619,18 @@ class CajeroCambioService
             if (!empty($complemento)) {
                 $this->registrarComplemento($idUsuarioFinanciero, $complemento, $fecRegOpe);
             }
-            $generoComplemento = !empty($complemento) && (bool) DB::scalar(
-                "SELECT COUNT(*) FROM usuario_financiero_complemento
-                  WHERE usuario_financiero_id = :id AND fecha_registro = :fecha",
-                [':id' => $idUsuarioFinanciero, ':fecha' => $fecRegOpe]
-            );
+            // El Formulario (Complemento) y el Resultado de Control se imprimen
+            // según las banderas del cliente en usuario_financiero: mecanismo del
+            // legacy, se ponen en 'S' al registrar y se consumen ('N') al imprimir.
+            // Un cliente nuevo nace con ambas en 'S', así sus documentos quedan
+            // disponibles desde la pantalla de resultado aunque no se haya
+            // capturado el complemento extendido (el PDF se arma con los datos
+            // base del cliente).
+            $ufDocFlags = DB::selectOne(
+                "SELECT imprimir_formulario, imprimir_resultado_control
+                   FROM usuario_financiero WHERE id = :id",
+                [':id' => $idUsuarioFinanciero]
+            ) ?: [];
 
             // 2. INSERT saldo_caja — split por método de pago (efectivo vs QR/transferencia)
             $montoEfectivoBob = 0.0;
@@ -923,8 +930,8 @@ class CajeroCambioService
                     'id_cambio'        => (int) $idCambio,
                     'id_operacion'     => $idOperacion,
                     'tipo_operacion'   => $idOperacion === 1 ? 'COMPRA' : 'VENTA',
-                    'imprimir_formulario'        => $generoComplemento ? 'S' : 'N',
-                    'imprimir_resultado_control' => $generoComplemento ? 'S' : 'N',
+                    'imprimir_formulario'        => ($ufDocFlags['imprimir_formulario'] ?? 'N') === 'S' ? 'S' : 'N',
+                    'imprimir_resultado_control' => ($ufDocFlags['imprimir_resultado_control'] ?? 'N') === 'S' ? 'S' : 'N',
                     'mon_rec'          => $monRec,
                     'mon_ent'          => $monEnt,
                     'moneda_recibida'  => $monRecAbr,
