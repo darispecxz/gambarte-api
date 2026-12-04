@@ -33,7 +33,7 @@ class CajeroGiroService
     // Subcuentas contables
     private const SUBCUENTA_GIRO_POR_PAGAR_BOB = '24401101';
     private const SUBCUENTA_GIRO_POR_PAGAR_USD = '24401201';
-    private const SUBCUENTA_COMI_GIRO = '54105104';
+    private const SUBCUENTA_COMI_GIRO = '54105101';
     private const SUBCUENTA_DEBITO_FISCAL_IVA = '24204102';
     private const SUBCUENTA_TRANSACCION = '45502101';
     private const SUBCUENTA_IMPUESTO_TRANSACCIONES = '24204101';
@@ -1683,9 +1683,10 @@ class CajeroGiroService
 
         try {
             $fechaAsiento = substr($fecha, 0, 10);
+            // Numeración por (ejercicio, tipo de documento, agencia), igual que el legacy.
             $sigue = (int) DB::scalar(
-                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej",
-                [':ej' => $codejercicio], 'conta'
+                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej AND tipodocumento = :td AND idconcepto = :ag",
+                [':ej' => $codejercicio, ':td' => $tipoDocumento, ':ag' => $codAgencia], 'conta'
             ) + 1;
 
             $subcuentaGiro = $monRec === 1 ? self::SUBCUENTA_GIRO_POR_PAGAR_USD : self::SUBCUENTA_GIRO_POR_PAGAR_BOB;

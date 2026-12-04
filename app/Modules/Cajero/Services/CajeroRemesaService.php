@@ -44,10 +44,11 @@ class CajeroRemesaService
     private const DEFAULT_COTIZACION_VALIDEZ_HORAS = 4;
 
     private const SUBCUENTA_REMESA_POR_PAGAR = '24401202';
-    private const SUBCUENTA_REMESA_INT_ME = '24401202';
+    // Envío de remesa al exterior (paridad legacy): remesa por pagar ext. y comisión giro.
+    private const SUBCUENTA_REMESA_INT_ME = '24401203';
     private const SUBCUENTA_CAJA_BOB = '11101101';
     private const SUBCUENTA_CAJA_USD = '11101201';
-    private const SUBCUENTA_COMI_GIRO = '54105104';
+    private const SUBCUENTA_COMI_GIRO = '54105103';
     private const SUBCUENTA_DEBITO_FISCAL_IVA = '24204102';
     private const SUBCUENTA_TRANSACCION = '45502101';
     private const SUBCUENTA_IMPUESTO_TRANSACCIONES = '24204101';
@@ -56,6 +57,11 @@ class CajeroRemesaService
     private const SUBCUENTA_GANANCIA = '54201201';
     private const SUBCUENTA_CARG_CORRESPONSALIA = '24299202';
     private const SUBCUENTA_PERDIDA = '44502201';
+    // Pago de remesa (paridad legacy): el SC-PR debita la partida puente de
+    // cambio de moneda (18301102) contra caja/banco, y el asiento 'T' registra
+    // "otras partidas pendientes de cobro" (18301202) contra esa misma puente.
+    private const SUBCUENTA_PAGO_REMESA_CAMBIO         = '18301102';
+    private const SUBCUENTA_PAGO_REMESA_OTRAS_PARTIDAS = '18301202';
 
     public function destinos(): array
     {
@@ -2904,9 +2910,10 @@ HTML;
 
         try {
             $fechaAsiento = substr($fecha, 0, 10);
-            $sigue = (int) DB::scalar(
-                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej",
-                [':ej' => $codejercicio], 'conta'
+            // Numeración por (ejercicio, tipo de documento, agencia), igual que el legacy.
+            $numeroEcer = (int) DB::scalar(
+                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej AND tipodocumento = 'EC-ER' AND idconcepto = :ag",
+                [':ej' => $codejercicio, ':ag' => $codAgencia], 'conta'
             ) + 1;
 
             // ─── ASIENTO 1: EC-ER ───
@@ -2923,7 +2930,7 @@ HTML;
                 ':concepto'   => $glosa,
                 ':fecha'      => $fechaAsiento,
                 ':idconcepto' => $codAgencia,
-                ':numero'     => $sigue,
+                ':numero'     => $numeroEcer,
             ], 'conta');
 
             $idasiento = DB::lastInsertId('conta');
@@ -3102,6 +3109,11 @@ HTML;
             if ($casoClp) {
                 $glosaT = mb_strtoupper("{$clienteNombre} - {$agenciaDesc} - {$beneficiario} - {$destinoDesc} -REGISTRO POR CARGOS DEL CORRESPONSAL FINANCIERO PENDIENTE DE PAGO POR EL ENVIO DE REMESA #{$codigo} DE {$divisa} " . number_format($monto, 2, '.', ''));
 
+                $numeroT = (int) DB::scalar(
+                    "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej AND tipodocumento = 'T' AND idconcepto = :ag",
+                    [':ej' => $codejercicio, ':ag' => $codAgencia], 'conta'
+                ) + 1;
+
                 DB::execute("
                     INSERT INTO co_asientos (
                         codejercicio, codplanasiento, concepto, documento, editable,
@@ -3115,7 +3127,7 @@ HTML;
                     ':concepto'   => $glosaT,
                     ':fecha'      => $fechaAsiento,
                     ':idconcepto' => $codAgencia,
-                    ':numero'     => $sigue,
+                    ':numero'     => $numeroT,
                 ], 'conta');
 
                 $idasiento2 = DB::lastInsertId('conta');
@@ -3157,12 +3169,18 @@ HTML;
         int $idasiento, string $codejercicio, string $codsubcuenta,
         string $idconcepto, int $codserie,
         float $debe, float $debeme, float $haber, float $haberme,
-        float $recargo
+        float $recargo, ?float $tasaconvFijo = null, string $documento = ''
     ): void {
         $idsubcuenta = $this->getIdSubcuenta($codsubcuenta, $codejercicio);
-        $tasaconv = 0;
-        if ($debeme > 0) $tasaconv = $debe / $debeme;
-        elseif ($haberme > 0) $tasaconv = $haber / $haberme;
+        if ($tasaconvFijo !== null) {
+            $tasaconv = $tasaconvFijo;
+        } elseif ($debeme > 0) {
+            $tasaconv = $debe / $debeme;
+        } elseif ($haberme > 0) {
+            $tasaconv = $haber / $haberme;
+        } else {
+            $tasaconv = 0;
+        }
 
         DB::execute("
             INSERT INTO co_partidas (
@@ -3172,7 +3190,7 @@ HTML;
                 idpartida, idsubcuenta, iva, punteada, recargo, tasaconv, tipodocumento
             ) VALUES (
                 0, '', NULL, 'BOB', :codserie,
-                :codsubcuenta, NULL, :debe, :debeme, '', NULL,
+                :codsubcuenta, NULL, :debe, :debeme, :documento, NULL,
                 :haber, :haberme, :asiento, :idconcepto, NULL,
                 '', :idsub, 0, 0, :recargo, :tasaconv, NULL
             )
@@ -3181,6 +3199,7 @@ HTML;
             ':codsubcuenta' => $codsubcuenta,
             ':debe'         => $debe,
             ':debeme'       => $debeme,
+            ':documento'    => $documento,
             ':haber'        => $haber,
             ':haberme'      => $haberme,
             ':asiento'      => $idasiento,
@@ -5200,15 +5219,28 @@ HTML;
 
         try {
             $fechaAsiento = substr($fecha, 0, 10);
-            $sigue = (int) DB::scalar(
-                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej",
-                [':ej' => $codejercicio], 'conta'
-            ) + 1;
 
             $montoBob = $monRec === 2 ? $monto : round($monto * $oficial, 2);
             $montoMe  = $monRec === 2 ? round($monto / $oficial, 2) : $monto;
 
-            $glosa = mb_strtoupper("PAGO DE REMESA INTERNACIONAL #{$codigo} - {$agenciaDesc}");
+            // Datos de remitente/beneficiario y moneda para la glosa (legacy).
+            $remInfo = DB::selectOne("
+                SELECT usuario_financiero, destinatario, moneda
+                FROM tmp_reporte_remesa WHERE codigo = :c LIMIT 1
+            ", [':c' => $codigo], 'chile');
+            $remitente    = $remInfo['usuario_financiero'] ?? '';
+            $beneficiario = $remInfo['destinatario'] ?? '';
+            $monedaAbr    = $remInfo['moneda'] ?? ($monRec === 1 ? 'USD' : 'BOB');
+            $montoGlosa   = number_format($monto, 2, ',', '.');
+
+            // ─── ASIENTO 1: SC-PR (pago de la remesa al beneficiario) ───
+            // Numeración por tipo de documento, igual que el legacy.
+            $numeroScpr = (int) DB::scalar(
+                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej AND tipodocumento = 'SC-PR' AND idconcepto = :ag",
+                [':ej' => $codejercicio, ':ag' => $codAgencia], 'conta'
+            ) + 1;
+
+            $glosaScpr = mb_strtoupper("{$remitente} - {$beneficiario} - {$agenciaDesc} - PAGO DE REMESA CGR #{$codigo} DE {$monedaAbr} {$montoGlosa}");
 
             DB::execute("
                 INSERT INTO co_asientos (
@@ -5220,28 +5252,25 @@ HTML;
                 )
             ", [
                 ':ej'         => $codejercicio,
-                ':concepto'   => $glosa,
+                ':concepto'   => $glosaScpr,
                 ':fecha'      => $fechaAsiento,
                 ':idconcepto' => $codAgencia,
-                ':numero'     => $sigue,
+                ':numero'     => $numeroScpr,
             ], 'conta');
 
             $idasiento = DB::lastInsertId('conta');
 
-            // Remesa por pagar (DEBE) - revierte la obligación
-            $this->insertPartida($idasiento, $codejercicio, self::SUBCUENTA_REMESA_POR_PAGAR, $codAgencia, $codigo,
-                $montoBob, $montoMe, 0, 0, $oficial);
+            // SC-PR P1: Cambio de moneda (partida puente) — DEBE
+            $this->insertPartida($idasiento, $codejercicio, self::SUBCUENTA_PAGO_REMESA_CAMBIO, $codAgencia, $codigo,
+                $montoBob, $montoMe, 0, 0, $oficial, 1.0, '');
 
+            // SC-PR P2: Salida de caja (efectivo) o banco (depósito) — HABER
             if ($tipoPago === 0) {
-                // Efectivo: Salida caja (HABER)
-                $subcuentaCaja = $monRec === 1 ? self::SUBCUENTA_CAJA_USD : self::SUBCUENTA_CAJA_BOB;
-                $this->insertPartida($idasiento, $codejercicio, $subcuentaCaja, $codAgencia, $codigo,
-                    0, 0, $montoBob, $montoMe, $oficial);
+                $subcuentaSalida = $monRec === 1 ? self::SUBCUENTA_CAJA_USD : self::SUBCUENTA_CAJA_BOB;
             } else {
-                // Depósito: Salida banco (HABER)
-                $codsubcuenta = $datosBancarios['codsubcuenta'] ?? '';
-                if (!$codsubcuenta) {
-                    $codsubcuenta = DB::scalar("
+                $subcuentaSalida = $datosBancarios['codsubcuenta'] ?? '';
+                if (!$subcuentaSalida) {
+                    $subcuentaSalida = DB::scalar("
                         SELECT codsubcuenta FROM cuenta_bancaria
                         WHERE num_cuenta_bancaria = :cuenta AND id_entidad_financiera = :entidad AND estado = 'A'
                         LIMIT 1
@@ -5250,15 +5279,55 @@ HTML;
                         ':entidad' => (int) ($datosBancarios['id_entidad_financiera'] ?? 0),
                     ]) ?: self::SUBCUENTA_CAJA_BOB;
                 }
-                $this->insertPartida($idasiento, $codejercicio, $codsubcuenta, $codAgencia, $codigo,
-                    0, 0, $montoBob, $montoMe, $oficial);
             }
+            $this->insertPartida($idasiento, $codejercicio, $subcuentaSalida, $codAgencia, $codigo,
+                0, 0, $montoBob, $montoMe, $oficial, 1.0, 'N/A');
 
             DB::execute("
                 UPDATE co_asientos SET importe = (
                     SELECT COALESCE(SUM(debe), 0) FROM co_partidas WHERE idasiento = :id
                 ) WHERE idasiento = :id2
             ", [':id' => $idasiento, ':id2' => $idasiento], 'conta');
+
+            // ─── ASIENTO 2: T (registro por cambio de moneda / otras partidas pendientes de cobro) ───
+            $numeroT = (int) DB::scalar(
+                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej AND tipodocumento = 'T' AND idconcepto = :ag",
+                [':ej' => $codejercicio, ':ag' => $codAgencia], 'conta'
+            ) + 1;
+
+            $glosaT = mb_strtoupper("REGISTRO POR CAMBIO DE MONEDA OTRAS PARTIDAS PENDIENTES DE COBRO DEL PAGO DE REMESA CGR #{$codigo} DE {$monedaAbr} {$montoGlosa}");
+
+            DB::execute("
+                INSERT INTO co_asientos (
+                    codejercicio, codplanasiento, concepto, documento, editable,
+                    fecha, idasiento, idconcepto, importe, numero, tipodocumento
+                ) VALUES (
+                    :ej, NULL, :concepto, '', 0,
+                    :fecha, '', :idconcepto, 0, :numero, 'T'
+                )
+            ", [
+                ':ej'         => $codejercicio,
+                ':concepto'   => $glosaT,
+                ':fecha'      => $fechaAsiento,
+                ':idconcepto' => $codAgencia,
+                ':numero'     => $numeroT,
+            ], 'conta');
+
+            $idasientoT = DB::lastInsertId('conta');
+
+            // T P1: Otras partidas pendientes de cobro — DEBE
+            $this->insertPartida($idasientoT, $codejercicio, self::SUBCUENTA_PAGO_REMESA_OTRAS_PARTIDAS, $codAgencia, $codigo,
+                $montoBob, $montoMe, 0, 0, $oficial, 1.0, '');
+
+            // T P2: Cambio de moneda (partida puente) — HABER
+            $this->insertPartida($idasientoT, $codejercicio, self::SUBCUENTA_PAGO_REMESA_CAMBIO, $codAgencia, $codigo,
+                0, 0, $montoBob, $montoMe, $oficial, 1.0, '');
+
+            DB::execute("
+                UPDATE co_asientos SET importe = (
+                    SELECT COALESCE(SUM(debe), 0) FROM co_partidas WHERE idasiento = :id
+                ) WHERE idasiento = :id2
+            ", [':id' => $idasientoT, ':id2' => $idasientoT], 'conta');
 
         } catch (\Throwable $e) {
             $this->encolarAsientoPendienteRemesa($idOperacionLog, $fecha, $e->getMessage());
