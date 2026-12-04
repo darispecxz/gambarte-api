@@ -118,11 +118,15 @@ class CajeroCotizacionService
             }
         }
 
-        return DB::transaction(function () use ($agenciasObjetivo, $idMoneda, $compra, $venta, $codUsuario, $rol) {
+        return DB::transaction(function () use ($agenciasObjetivo, $idMoneda, $compra, $venta, $codUsuario, $rol, $idAgenciaUsuario) {
             foreach ($agenciasObjetivo as $agencia) {
                 $this->publishForAgency($agencia, $idMoneda, $compra, $venta, $codUsuario);
             }
-            return $this->dashboard(0, $rol, count($agenciasObjetivo) === 1 ? $agenciasObjetivo[0] : null);
+            // Devolver el dashboard con la agencia real del usuario: para un cajero
+            // (no admin) resolveAgency ignora el 'requested' y usa la agencia del
+            // usuario, así que pasar 0 vaciaba la respuesta y la tabla no reflejaba
+            // el cambio recién publicado.
+            return $this->dashboard($idAgenciaUsuario, $rol, count($agenciasObjetivo) === 1 ? $agenciasObjetivo[0] : null);
         });
     }
 

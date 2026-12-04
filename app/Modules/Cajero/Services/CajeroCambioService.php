@@ -18,26 +18,20 @@ class CajeroCambioService
 
     public function cotizaciones(int $idAgencia): array
     {
+        // Tasas VIGENTES reales del cambio: se leen de `cotizacion` (estado='A'),
+        // la misma fuente que usa la operación al registrar el TC. `cotizacion_base`
+        // solo guarda el piso/historial y NO es el valor con que opera el cajero.
         $rows = DB::select("
-            SELECT cb.id_moneda, m.abreviatura AS moneda, m.descripcion AS moneda_desc,
-                   cb.id_operacion, cb.valor_base
-            FROM cotizacion_base cb
-            JOIN (
-                SELECT id_moneda, id_operacion, MAX(fecha_creacion) AS max_fecha
-                FROM cotizacion_base
-                WHERE id_agencia = :ag2
-                  AND id_operacion IN (1, 2)
-                  AND id_moneda != 2
-                GROUP BY id_moneda, id_operacion
-            ) ult ON ult.id_moneda = cb.id_moneda
-                 AND ult.id_operacion = cb.id_operacion
-                 AND ult.max_fecha = cb.fecha_creacion
-            JOIN moneda m ON m.id_moneda = cb.id_moneda
-            WHERE cb.id_agencia = :ag
-              AND cb.id_operacion IN (1, 2)
-              AND cb.id_moneda != 2
-            ORDER BY cb.id_moneda, cb.id_operacion
-        ", [':ag' => $idAgencia, ':ag2' => $idAgencia]);
+            SELECT c.id_moneda, m.abreviatura AS moneda, m.descripcion AS moneda_desc,
+                   c.id_operacion, c.valor
+            FROM cotizacion c
+            JOIN moneda m ON m.id_moneda = c.id_moneda
+            WHERE c.id_agencia = :ag
+              AND c.id_operacion IN (1, 2)
+              AND c.id_moneda != 2
+              AND c.estado = 'A'
+            ORDER BY c.id_moneda, c.id_operacion
+        ", [':ag' => $idAgencia]);
 
         $map = [];
         foreach ($rows as $r) {
@@ -52,9 +46,9 @@ class CajeroCambioService
                 ];
             }
             if ((int) $r['id_operacion'] === 1) {
-                $map[$mid]['compra'] = (float) $r['valor_base'];
+                $map[$mid]['compra'] = (float) $r['valor'];
             } else {
-                $map[$mid]['venta'] = (float) $r['valor_base'];
+                $map[$mid]['venta'] = (float) $r['valor'];
             }
         }
 
