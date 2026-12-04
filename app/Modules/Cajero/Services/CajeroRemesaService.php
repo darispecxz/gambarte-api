@@ -2913,12 +2913,10 @@ HTML;
             DB::execute("
                 INSERT INTO co_asientos (
                     codejercicio, codplanasiento, concepto, documento, editable,
-                    fecha, idasiento, idconcepto, importe, numero, tipodocumento,
-                    cod_usuario, fecha_trans, origen
+                    fecha, idasiento, idconcepto, importe, numero, tipodocumento
                 ) VALUES (
                     :ej, NULL, :concepto, '', 0,
-                    :fecha, '', :idconcepto, 0, :numero, 'EC-ER',
-                    'CGR', :fecha_t, 'POS'
+                    :fecha, '', :idconcepto, 0, :numero, 'EC-ER'
                 )
             ", [
                 ':ej'         => $codejercicio,
@@ -2926,7 +2924,6 @@ HTML;
                 ':fecha'      => $fechaAsiento,
                 ':idconcepto' => $codAgencia,
                 ':numero'     => $sigue,
-                ':fecha_t'    => $fecha,
             ], 'conta');
 
             $idasiento = DB::lastInsertId('conta');
@@ -3108,12 +3105,10 @@ HTML;
                 DB::execute("
                     INSERT INTO co_asientos (
                         codejercicio, codplanasiento, concepto, documento, editable,
-                        fecha, idasiento, idconcepto, importe, numero, tipodocumento,
-                        cod_usuario, fecha_trans, origen
+                        fecha, idasiento, idconcepto, importe, numero, tipodocumento
                     ) VALUES (
                         :ej, NULL, :concepto, '', 0,
-                        :fecha, '', :idconcepto, 0, :numero, 'T',
-                        'CGR', :fecha_t, 'POS'
+                        :fecha, '', :idconcepto, 0, :numero, 'T'
                     )
                 ", [
                     ':ej'         => $codejercicio,
@@ -3121,7 +3116,6 @@ HTML;
                     ':fecha'      => $fechaAsiento,
                     ':idconcepto' => $codAgencia,
                     ':numero'     => $sigue,
-                    ':fecha_t'    => $fecha,
                 ], 'conta');
 
                 $idasiento2 = DB::lastInsertId('conta');
@@ -5219,12 +5213,10 @@ HTML;
             DB::execute("
                 INSERT INTO co_asientos (
                     codejercicio, codplanasiento, concepto, documento, editable,
-                    fecha, idasiento, idconcepto, importe, numero, tipodocumento,
-                    cod_usuario, fecha_trans, origen
+                    fecha, idasiento, idconcepto, importe, numero, tipodocumento
                 ) VALUES (
                     :ej, NULL, :concepto, '', 0,
-                    :fecha, '', :idconcepto, 0, :numero, 'SC-PR',
-                    'CGR', :fecha_t, 'POS'
+                    :fecha, '', :idconcepto, 0, :numero, 'SC-PR'
                 )
             ", [
                 ':ej'         => $codejercicio,
@@ -5232,7 +5224,6 @@ HTML;
                 ':fecha'      => $fechaAsiento,
                 ':idconcepto' => $codAgencia,
                 ':numero'     => $sigue,
-                ':fecha_t'    => $fecha,
             ], 'conta');
 
             $idasiento = DB::lastInsertId('conta');

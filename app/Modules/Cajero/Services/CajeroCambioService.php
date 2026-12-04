@@ -1017,12 +1017,10 @@ class CajeroCambioService
             DB::execute("
                 INSERT INTO co_asientos (
                     codejercicio, codplanasiento, concepto, documento, editable,
-                    fecha, idasiento, idconcepto, importe, numero, tipodocumento,
-                    cod_usuario, fecha_trans, origen
+                    fecha, idasiento, idconcepto, importe, numero, tipodocumento
                 ) VALUES (
                     :ej, NULL, :concepto, '', 0,
-                    :fecha, '', :idconcepto, :importe, :numero, :tipodoc,
-                    :usr, :fecha_t, 'POS'
+                    :fecha, '', :idconcepto, :importe, :numero, :tipodoc
                 )
             ", [
                 ':ej'         => $codejercicio,
@@ -1032,8 +1030,6 @@ class CajeroCambioService
                 ':importe'    => $totalOperacionBob,
                 ':numero'     => $sigue,
                 ':tipodoc'    => $tipodocumento,
-                ':usr'        => 'CGR',
-                ':fecha_t'    => $fecha,
             ], 'conta');
 
             $idasiento = DB::lastInsertId('conta');
