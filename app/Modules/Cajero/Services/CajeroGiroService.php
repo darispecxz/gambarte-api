@@ -1384,9 +1384,15 @@ class CajeroGiroService
                        g.fec_crea_giro, g.estado, g.correlativo_agencia, g.mon_rec,
                        g.id_agencia_origen, g.id_agencia_destino, g.cuenta_bancaria,
                        g.impresion_pcc08, g.usuario_financiero_id,
-                       (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                         WHERE ufc.usuario_financiero_id = g.usuario_financiero_id
-                           AND ufc.fecha_registro = g.fec_crea_giro) AS tiene_complemento,
+                       (SELECT CASE WHEN EXISTS(
+                                 SELECT 1 FROM usuario_financiero uf2
+                                  WHERE uf2.id = g.usuario_financiero_id
+                                    AND uf2.fec_crea_usu_fin = g.fec_crea_giro
+                               ) OR EXISTS(
+                                 SELECT 1 FROM usuario_financiero_complemento ufc
+                                  WHERE ufc.usuario_financiero_id = g.usuario_financiero_id
+                                    AND ufc.fecha_registro = g.fec_crea_giro
+                               ) THEN 1 ELSE 0 END) AS tiene_complemento,
                        m.abreviatura AS moneda,
                        CONCAT(uf.nombres, ' ', uf.ape_pat, ' ', COALESCE(uf.ape_mat, '')) AS remitente,
                        CONCAT(d.nombres, ' ', d.ape_pat, ' ', COALESCE(d.ape_mat, '')) AS destinatario,
