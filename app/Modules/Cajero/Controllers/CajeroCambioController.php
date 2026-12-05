@@ -323,7 +323,11 @@ class CajeroCambioController extends ApiController
         $hasta     = $this->optionalFecha($request, 'hasta');
         $operacion = $this->intParam($request, 'operacion');
 
-        $records = $this->reportService->cambios($desde, $hasta, $idAgencia, $operacion, $codUsuario);
+        // Un administrador ve los cambios de todos los cajeros de la agencia; un
+        // cajero normal solo los suyos. El rol se resuelve desde el token.
+        $scopeUsuario = $this->puedeVerTodosLosCajeros($claims) ? null : (int) $codUsuario;
+
+        $records = $this->reportService->cambios($desde, $hasta, $idAgencia, $operacion, $scopeUsuario);
 
         $totals = $this->buildTotals($records);
 

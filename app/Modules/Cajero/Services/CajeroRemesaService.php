@@ -1967,10 +1967,18 @@ class CajeroRemesaService
 
     // ─── Historial de remesas (cajero) ──────────────────────────────────
 
-    public function historialRemesas(int $codUsuario, int $idAgencia, string $desde, string $hasta, ?int $estado = null, ?string $codigo = null): array
+    public function historialRemesas(?int $codUsuario, int $idAgencia, string $desde, string $hasta, ?int $estado = null, ?string $codigo = null): array
     {
-        $params = [':usr' => $codUsuario, ':ag' => $idAgencia, ':desde' => $desde, ':hasta' => $hasta];
-        $where = "r.cod_usuario = :usr AND r.id_agencia = :ag AND DATE(r.fec_crea_remesa) BETWEEN :desde AND :hasta";
+        $params = [':ag' => $idAgencia, ':desde' => $desde, ':hasta' => $hasta];
+        $where = "r.id_agencia = :ag AND DATE(r.fec_crea_remesa) BETWEEN :desde AND :hasta";
+
+        // Alcance por cajero: solo se restringe cuando se recibe un cod_usuario
+        // (cajero normal). Para un administrador llega null y se omite el filtro,
+        // de modo que vea las remesas de todos los cajeros de la agencia.
+        if ($codUsuario !== null) {
+            $where .= " AND r.cod_usuario = :usr";
+            $params[':usr'] = $codUsuario;
+        }
 
         if ($estado !== null) {
             $where .= " AND r.estado = :estado";
@@ -2014,7 +2022,8 @@ class CajeroRemesaService
                        (SELECT m.abreviatura FROM moneda m WHERE m.id_moneda = r.mon_rec) AS moneda,
                        CONCAT(uf.nombres, ' ', uf.ape_pat, ' ', uf.ape_mat) AS remitente,
                        CONCAT(d.nombres, ' ', d.ape_pat, ' ', d.ape_mat) AS destinatario,
-                       ds.descripcion AS destino
+                       ds.descripcion AS destino,
+                       u.login_usu AS operador
                 FROM remesa r
                 LEFT JOIN (
                     SELECT DISTINCT num_doc_identidad, id_expedicion, id_tipo_doc_identidad,
@@ -2025,6 +2034,8 @@ class CajeroRemesaService
                      AND uf.id_tipo_doc_identidad = r.id_tipo_doc_identidad
                 LEFT JOIN destinatario d ON d.id_destinatario = r.id_destinatario
                 LEFT JOIN destino ds ON ds.id_destino = r.id_destino
+                LEFT JOIN trabajador t ON t.cod_trab = r.cod_usuario
+                LEFT JOIN usuario u ON u.cod_trab = t.cod_trab
                 WHERE {$where}
                 ORDER BY r.fec_crea_remesa DESC";
 
@@ -2065,6 +2076,7 @@ class CajeroRemesaService
                 'formaPago'     => (int) $r['id_forma_pago_chile'],
                 'formaPagoDesc' => (int) $r['id_forma_pago_chile'] === 2 ? 'Depósito' : 'Efectivo',
                 'idPago'        => $r['id_pago'] !== null ? (int) $r['id_pago'] : null,
+                'operador'      => $r['operador'] ?? null,
             ];
         }, $rows);
     }

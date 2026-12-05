@@ -243,7 +243,12 @@ class CajeroMovimientosService
             $this->registrarLog($uuid, 'traspaso_cajero', $idCajaOrigen, null, $codUsuario, $idAgencia, (int) $cajaOrigen['id_moneda'], $monto, $ip, ['concepto' => $concepto, 'id_caja_destino' => $idCajaDestino, 'cortes' => $cortes]);
 
             $monAbr = DB::scalar("SELECT abreviatura FROM moneda WHERE id_moneda = :m", [':m' => $cajaOrigen['id_moneda']]);
-            $cajeroDestino = DB::scalar("SELECT CONCAT(nombre, ' ', apellido) FROM usuario WHERE cod_usuario = :u", [':u' => $cajaDestino['cod_usuario']]);
+            $cajeroDestino = DB::scalar(
+                "SELECT TRIM(CONCAT(COALESCE(t.nom_trab, ''), ' ', COALESCE(t.ape_pat_trab, ''), ' ', COALESCE(t.ape_mat_trab, '')))
+                 FROM usuario u LEFT JOIN trabajador t ON t.cod_trab = u.cod_trab
+                 WHERE u.cod_usuario = :u",
+                [':u' => $cajaDestino['cod_usuario']]
+            );
 
             return [
                 'success' => true,
@@ -637,14 +642,16 @@ class CajeroMovimientosService
 
         return DB::select("
             SELECT e.*, m.abreviatura AS moneda, m.descripcion AS moneda_desc,
-                   CONCAT(u.nombre, ' ', u.apellido) AS cajero_nombre,
+                   TRIM(CONCAT(COALESCE(t.nom_trab, ''), ' ', COALESCE(t.ape_pat_trab, ''), ' ', COALESCE(t.ape_mat_trab, ''))) AS cajero_nombre,
                    c.num_caja,
-                   CONCAT(ua.nombre, ' ', ua.apellido) AS aprobador_nombre
+                   TRIM(CONCAT(COALESCE(ta.nom_trab, ''), ' ', COALESCE(ta.ape_pat_trab, ''), ' ', COALESCE(ta.ape_mat_trab, ''))) AS aprobador_nombre
             FROM pos_egreso e
             JOIN moneda m ON m.id_moneda = e.id_moneda
             JOIN usuario u ON u.cod_usuario = e.cod_usuario_cajero
+            LEFT JOIN trabajador t ON t.cod_trab = u.cod_trab
             LEFT JOIN caja c ON c.id_caja = e.id_caja
             LEFT JOIN usuario ua ON ua.cod_usuario = e.cod_usuario_aprobador
+            LEFT JOIN trabajador ta ON ta.cod_trab = ua.cod_trab
             WHERE e.id_agencia = :ag
               AND DATE(e.created_at) BETWEEN :desde AND :hasta
             ORDER BY
@@ -992,13 +999,17 @@ class CajeroMovimientosService
         // Abiertas según `pos_sesion_caja` (fuente única, igual que Cambio/Giro y
         // el destino de bóvedas). El join a la sesión 'abierta' de hoy garantiza
         // que sólo aparezcan cajas realmente abiertas.
+        // El nombre del cajero vive en `trabajador` (la tabla `usuario` no tiene
+        // nombre/apellido); se arma vía usuario.cod_trab → trabajador, igual que
+        // el reporte de caja.
         return DB::select("
             SELECT c.id_caja, c.num_caja, c.id_moneda, m.abreviatura AS moneda,
-                   u.nombre, u.apellido, CONCAT(u.nombre, ' ', u.apellido) AS cajero
+                   TRIM(CONCAT(COALESCE(t.nom_trab, ''), ' ', COALESCE(t.ape_pat_trab, ''), ' ', COALESCE(t.ape_mat_trab, ''))) AS cajero
             FROM pos_sesion_caja s
             JOIN caja c   ON c.id_caja = s.id_caja AND c.estado = 'A' AND c.id_tipo_unidad = 2
             JOIN moneda m ON m.id_moneda = c.id_moneda
             JOIN usuario u ON u.cod_usuario = c.cod_usuario
+            LEFT JOIN trabajador t ON t.cod_trab = u.cod_trab
             WHERE s.fecha = CURDATE() AND s.estado = 'abierta'
               AND c.id_agencia = :ag AND c.id_moneda = :mon AND c.cod_usuario != :usr
             ORDER BY c.num_caja
