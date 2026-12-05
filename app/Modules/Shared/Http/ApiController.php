@@ -8,6 +8,26 @@ use Illuminate\Http\Request;
 
 abstract class ApiController extends Controller
 {
+    /**
+     * Roles que pueden ver los movimientos de TODOS los cajeros de la agencia
+     * seleccionada (no solo los propios). Un usuario con otro rol ve únicamente
+     * sus propias operaciones. El escopeo real vive en el backend: nunca se
+     * confía en un parámetro del cliente para ensanchar el alcance.
+     *
+     * 2 = ADMIN.
+     */
+    protected const REPORTES_ADMIN_ROLES = [2];
+
+    /**
+     * Determina, a partir del rol resuelto en el token, si el usuario puede ver
+     * los movimientos de todos los cajeros de su agencia.
+     */
+    protected function puedeVerTodosLosCajeros(array $claims): bool
+    {
+        $rol = (int) ($claims['rol']['id_rol'] ?? 0);
+        return in_array($rol, self::REPORTES_ADMIN_ROLES, true);
+    }
+
     protected function ok($data, ?string $message = null): JsonResponse
     {
         return response()->json([

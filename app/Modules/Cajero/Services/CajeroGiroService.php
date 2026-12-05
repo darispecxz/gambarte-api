@@ -1391,7 +1391,8 @@ class CajeroGiroService
                        CONCAT(uf.nombres, ' ', uf.ape_pat, ' ', COALESCE(uf.ape_mat, '')) AS remitente,
                        CONCAT(d.nombres, ' ', d.ape_pat, ' ', COALESCE(d.ape_mat, '')) AS destinatario,
                        ao.descripcion AS agencia_origen, ad.descripcion AS agencia_destino,
-                       cbg.numero_cuenta AS banco_cuenta, ef.descripcion AS banco_nombre
+                       cbg.numero_cuenta AS banco_cuenta, ef.descripcion AS banco_nombre,
+                       u.login_usu AS operador
                 FROM giro g
                 LEFT JOIN usuario_financiero uf ON uf.id = g.usuario_financiero_id
                 LEFT JOIN destinatario d ON d.id_destinatario = g.id_destinatario
@@ -1400,6 +1401,8 @@ class CajeroGiroService
                 LEFT JOIN agencia ad ON ad.id_agencia = g.id_agencia_destino
                 LEFT JOIN cuenta_bancaria_giros cbg ON cbg.id_destinatario = g.id_destinatario
                 LEFT JOIN entidad_financiera ef ON ef.id_entidad_financiera = cbg.id_entidad_financiera
+                LEFT JOIN trabajador t ON t.cod_trab = g.cod_usuario
+                LEFT JOIN usuario u ON u.cod_trab = t.cod_trab
                 WHERE {$where}
                 ORDER BY g.fec_crea_giro DESC";
 
@@ -1431,6 +1434,7 @@ class CajeroGiroService
             'impresionPcc08'      => $r['impresion_pcc08'] ?? 'N',
             'usuarioFinancieroId' => (int) ($r['usuario_financiero_id'] ?? 0),
             'tieneComplemento'    => (int) ($r['tiene_complemento'] ?? 0),
+            'operador'            => $r['operador'] ?? null,
         ], $rows);
     }
 

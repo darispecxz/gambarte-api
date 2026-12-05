@@ -304,7 +304,11 @@ class CajeroRemesaController extends ApiController
         $codigo = $request->query('codigo') !== null && $request->query('codigo') !== ''
                   ? (int) $request->query('codigo') : null;
 
-        $records = $this->service->historialRemesas($codUsuario, $idAgencia, $desde, $hasta, $estado, $codigo);
+        // Un administrador ve las remesas de todos los cajeros de la agencia; un
+        // cajero normal solo las suyas. El rol se resuelve desde el token.
+        $scopeUsuario = $this->puedeVerTodosLosCajeros($claims) ? null : (int) $codUsuario;
+
+        $records = $this->service->historialRemesas($scopeUsuario, $idAgencia, $desde, $hasta, $estado, $codigo);
         return $this->ok($records);
     }
 
