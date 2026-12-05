@@ -130,9 +130,15 @@ class OperationsReportService
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = c.mon_rec) AS mon_rec_desc,
                        (SELECT m.abreviatura FROM moneda m WHERE m.id_moneda = c.mon_ent) AS mon_ent_abr,
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = c.mon_ent) AS mon_ent_desc,
-                       (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                         WHERE ufc.usuario_financiero_id = c.usuario_financiero_id
-                           AND ufc.fecha_registro = c.fec_crea_cambio) AS tiene_complemento
+                       (SELECT CASE WHEN EXISTS(
+                                 SELECT 1 FROM usuario_financiero uf2
+                                  WHERE uf2.id = c.usuario_financiero_id
+                                    AND uf2.fec_crea_usu_fin = c.fec_crea_cambio
+                               ) OR EXISTS(
+                                 SELECT 1 FROM usuario_financiero_complemento ufc
+                                  WHERE ufc.usuario_financiero_id = c.usuario_financiero_id
+                                    AND ufc.fecha_registro = c.fec_crea_cambio
+                               ) THEN 1 ELSE 0 END) AS tiene_complemento
                 FROM cambio c
                 INNER JOIN agencia a ON a.id_agencia = c.id_agencia
                 INNER JOIN operacion o ON o.id_operacion = c.id_operacion
@@ -322,9 +328,15 @@ class OperationsReportService
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = g.mon_rec) AS mon_rec_desc,
                        (SELECT m.abreviatura FROM moneda m WHERE m.id_moneda = g.mon_ent) AS mon_ent_abr,
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = g.mon_ent) AS mon_ent_desc,
-                       (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                         WHERE ufc.usuario_financiero_id = g.usuario_financiero_id
-                           AND ufc.fecha_registro = g.fec_crea_giro) AS tiene_complemento
+                       (SELECT CASE WHEN EXISTS(
+                                 SELECT 1 FROM usuario_financiero uf2
+                                  WHERE uf2.id = g.usuario_financiero_id
+                                    AND uf2.fec_crea_usu_fin = g.fec_crea_giro
+                               ) OR EXISTS(
+                                 SELECT 1 FROM usuario_financiero_complemento ufc
+                                  WHERE ufc.usuario_financiero_id = g.usuario_financiero_id
+                                    AND ufc.fecha_registro = g.fec_crea_giro
+                               ) THEN 1 ELSE 0 END) AS tiene_complemento
                 FROM giro g
                 INNER JOIN agencia ao ON ao.id_agencia = g.id_agencia_origen
                 INNER JOIN agencia ad ON ad.id_agencia = g.id_agencia_destino
@@ -538,9 +550,15 @@ class OperationsReportService
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = r.mon_rec) AS mon_rec_desc,
                        (SELECT m.abreviatura FROM moneda m WHERE m.id_moneda = r.mon_ent) AS mon_ent_abr,
                        (SELECT m.descripcion FROM moneda m WHERE m.id_moneda = r.mon_ent) AS mon_ent_desc,
-                       (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                         WHERE ufc.usuario_financiero_id = r.usuario_financiero_id
-                           AND ufc.fecha_registro = r.fec_crea_remesa) AS tiene_complemento
+                       (SELECT CASE WHEN EXISTS(
+                                 SELECT 1 FROM usuario_financiero uf2
+                                  WHERE uf2.id = r.usuario_financiero_id
+                                    AND uf2.fec_crea_usu_fin = r.fec_crea_remesa
+                               ) OR EXISTS(
+                                 SELECT 1 FROM usuario_financiero_complemento ufc
+                                  WHERE ufc.usuario_financiero_id = r.usuario_financiero_id
+                                    AND ufc.fecha_registro = r.fec_crea_remesa
+                               ) THEN 1 ELSE 0 END) AS tiene_complemento
                 FROM remesa r
                 INNER JOIN agencia a ON a.id_agencia = r.id_agencia
                 INNER JOIN trabajador t ON t.cod_trab = r.cod_usuario

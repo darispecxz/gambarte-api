@@ -1943,9 +1943,15 @@ class CajeroRemesaService
             SELECT r.*,
                 uf.nombres, uf.ape_pat, uf.ape_mat,
                 uf.imprimir_formulario, uf.imprimir_resultado_control,
-                (SELECT COUNT(*) FROM usuario_financiero_complemento ufc
-                  WHERE ufc.usuario_financiero_id = r.usuario_financiero_id
-                    AND ufc.fecha_registro = r.fec_crea_remesa) AS tiene_complemento,
+                (SELECT CASE WHEN EXISTS(
+                          SELECT 1 FROM usuario_financiero uf2
+                           WHERE uf2.id = r.usuario_financiero_id
+                             AND uf2.fec_crea_usu_fin = r.fec_crea_remesa
+                        ) OR EXISTS(
+                          SELECT 1 FROM usuario_financiero_complemento ufc
+                           WHERE ufc.usuario_financiero_id = r.usuario_financiero_id
+                             AND ufc.fecha_registro = r.fec_crea_remesa
+                        ) THEN 1 ELSE 0 END) AS tiene_complemento,
                 d.nombres AS dest_nombres, d.ape_pat AS dest_ape_pat, d.ape_mat AS dest_ape_mat,
                 d.cuenta AS dest_cuenta, d.id_banco_chile AS dest_id_banco,
                 m_rec.abreviatura AS moneda_recibida,
