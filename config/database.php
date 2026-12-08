@@ -14,6 +14,11 @@ return [
             'username' => env('DB_CGR_USERNAME', ''),
             'password' => env('DB_CGR_PASSWORD', ''),
             'unix_socket' => env('DB_SOCKET', ''),
+            // Bolivia (sin horario de verano). Fija la zona de la sesión MySQL para
+            // que NOW()/CURDATE()/CURRENT_TIMESTAMP guarden hora de Bolivia aunque el
+            // servidor de BD corra en UTC. Offset fijo -04:00 (no 'America/La_Paz'),
+            // porque muchos hosts no tienen cargadas las tablas de zonas nombradas.
+            'timezone' => env('DB_TIMEZONE', '-04:00'),
             'charset' => 'utf8mb4',
             'collation' => 'utf8mb4_unicode_ci',
             'prefix' => '',
@@ -32,6 +37,8 @@ return [
             'username' => env('DB_CONTA_USERNAME', ''),
             'password' => env('DB_CONTA_PASSWORD', ''),
             'unix_socket' => env('DB_SOCKET', ''),
+            // Misma zona horaria de Bolivia que la conexión 'cgr' (ver nota arriba).
+            'timezone' => env('DB_TIMEZONE', '-04:00'),
             'charset' => 'utf8mb4',
             'collation' => 'utf8mb4_unicode_ci',
             'prefix' => '',

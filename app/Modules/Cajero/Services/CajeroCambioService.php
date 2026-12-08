@@ -503,9 +503,14 @@ class CajeroCambioService
                 $totalOperacionBob = $totalCambio;
                 $cambioBob = $cambio;
             } else {
-                // Venta: cliente trae BOB, recibe divisa → monto es el lado BOB
-                $totalOperacion = round($totalCambio + $cambio, 2);
-                $totalOperacionBob = $recibido;
+                // Venta: cliente trae BOB, recibe divisa → monto es el lado BOB.
+                // El total de la operación es el monto neto (divisa entregada y su
+                // equivalente en BOB), NO lo que el cliente tendió en efectivo. El
+                // excedente tendido es el cambio a devolver y va aparte en cambio_bob.
+                // Antes se usaba $recibido (lo tendido, p. ej. 705) como total, lo que
+                // inflaba el total de la operación e ignoraba el vuelto.
+                $totalOperacion = $totalCambio;
+                $totalOperacionBob = $monto;
                 $tipoCambioBob = $totalOperacion > 0
                     ? round($totalOperacionBob / $totalOperacion, 6)
                     : 0;
@@ -674,9 +679,13 @@ class CajeroCambioService
                     ", [':id' => $cajaEntrega['id_caja'], ':saldo' => -$montoEfectivoBob, ':fecha' => $fecRegOpe]);
                 }
             } else {
-                // VENTA: EC (recibido BOB) — solo la porción efectivo va a saldo_caja
+                // VENTA: EC (recibido BOB) — solo la porción efectivo va a saldo_caja.
+                // Es el efectivo NETO que se queda en caja (= porción efectivo del
+                // total), no lo que el cliente tendió: el vuelto ya no entra a caja.
+                // Antes se usaba $recibido (tendido) y la caja quedaba inflada por el
+                // cambio devuelto.
                 if ($montoEfectivoBob > 0) {
-                    $ecEfectivo = round($recibido * $ratioCash, 2);
+                    $ecEfectivo = round($montoEfectivoBob, 2);
                     DB::execute("
                         INSERT INTO saldo_caja (id_caja, saldo, fec_crea_saldo, conciliacion)
                         VALUES (:id, :saldo, :fecha, 'EC')

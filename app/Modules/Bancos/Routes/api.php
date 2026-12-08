@@ -21,6 +21,13 @@ Route::prefix('banking')->middleware(['jwt'])->group(function () {
 
         Route::get('/depositos',  [BankingOpsController::class, 'depositos']);
         Route::post('/depositos', [BankingOpsController::class, 'deposito']);
+
+        // Depósitos a cuentas de otra agencia (en tránsito: enviar / confirmar / revertir)
+        Route::get('/depositos/cuenta/transito',  [BankingOpsController::class, 'depositosCuentaTransito']);
+        Route::post('/depositos/cuenta',          [BankingOpsController::class, 'depositoCuenta']);
+        Route::post('/depositos/cuenta/confirmar', [BankingOpsController::class, 'confirmarDepositoCuenta']);
+        Route::post('/depositos/cuenta/revertir',  [BankingOpsController::class, 'revertirDepositoCuenta']);
+
         Route::get('/movimientos', [BankingOpsController::class, 'movimientos']);
 
         // ── Cheques ────────────────────────────────────────────────────

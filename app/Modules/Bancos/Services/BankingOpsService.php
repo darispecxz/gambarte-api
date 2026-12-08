@@ -878,6 +878,380 @@ class BankingOpsService
         ", $params);
     }
 
+    // ═══════════════════════════════════════════════════════════════════
+    //  Depósitos a cuentas de OTRA agencia ("Cuentas Gambarte", en tránsito)
+    //
+    //  Replica el flujo legacy sobre la MISMA tabla `deposito_cuenta`, para
+    //  interoperar con las pantallas legacy: una agencia ENVÍA (debita su caja
+    //  y deja el depósito en tránsito, estado 0) y la agencia DESTINO RECIBE
+    //  (acredita su cuenta bancaria y asienta en contabilidad, estado 1) o el
+    //  origen REVIERTE (devuelve el efectivo a la caja, estado 2).
+    // ═══════════════════════════════════════════════════════════════════
+
+    /** Envía efectivo de la caja a la cuenta bancaria de otra agencia (deja el depósito en tránsito). */
+    public function enviarDepositoCuenta(
+        int $idCaja, int $idAgencia, int $codUsuario, int $idAgenciaDestino,
+        int $idEntidad, string $numCuenta, float $monto,
+        ?string $referencia, ?string $glosa, string $uuid, string $ip
+    ): array {
+        $monto = round($monto, 4);
+        if ($monto <= 0)   return ['success' => false, 'message' => 'El monto debe ser mayor a 0.'];
+        if ($uuid === '')  return ['success' => false, 'message' => 'Falta el identificador de la operación (uuid).'];
+        if ($idAgenciaDestino === $idAgencia) {
+            return ['success' => false, 'message' => 'Para depósitos a su propia agencia use el depósito directo.'];
+        }
+
+        // Idempotencia por uuid (deposito_cuenta no tiene uuid; se apoya en el log).
+        if (DB::selectOne("SELECT id FROM pos_operacion_log WHERE uuid = :u LIMIT 1", [':u' => $uuid])) {
+            return ['success' => true, 'message' => 'La operación ya había sido registrada.', 'data' => ['replay' => true]];
+        }
+
+        $caja = DB::selectOne("
+            SELECT * FROM caja
+            WHERE id_caja = :id AND cod_usuario = :usr AND estado = 'A' AND id_tipo_unidad = 2
+        ", [':id' => $idCaja, ':usr' => $codUsuario]);
+        if (!$caja) return ['success' => false, 'message' => 'Caja no encontrada o no pertenece al usuario.'];
+
+        $sesion = DB::selectOne("
+            SELECT 1 FROM pos_sesion_caja
+            WHERE id_caja = :id AND fecha = CURDATE() AND estado = 'abierta' LIMIT 1
+        ", [':id' => $idCaja]);
+        if (!$sesion) return ['success' => false, 'message' => 'La caja no está abierta.'];
+
+        $idMoneda = (int) $caja['id_moneda'];
+        $cuenta = $this->cuentaPorNumero($idAgenciaDestino, $idEntidad, $numCuenta, $idMoneda);
+        if (!$cuenta) {
+            return ['success' => false, 'message' => 'La cuenta bancaria de destino no existe o no está activa en esa moneda.'];
+        }
+
+        $saldoCaja = $this->caja->saldoCaja($idCaja, date('Y-m-d'));
+        if ($monto > $saldoCaja) {
+            return ['success' => false, 'message' => 'Saldo insuficiente en caja. Disponible: ' . number_format($saldoCaja, 2) . '.'];
+        }
+
+        return DB::transaction(function () use (
+            $idCaja, $idAgencia, $codUsuario, $idAgenciaDestino, $cuenta, $monto, $referencia, $glosa, $uuid, $ip, $idMoneda
+        ) {
+            $fecCrea = date('Y-m-d H:i:s');
+
+            DB::execute("
+                INSERT INTO deposito_cuenta
+                    (id_caja, id_agencia_destino, id_entidad_financiera, num_cuenta_bancaria, monto,
+                     fec_crea_deposito_cuenta_caja, fec_mod_deposito_cuenta_caja, fec_cmp_deposito_cuenta_caja,
+                     comprobante, estado)
+                VALUES (:caja, :agd, :ent, :num, :monto, :fec, NULL, NULL, NULL, 0)
+            ", [
+                ':caja' => $idCaja, ':agd' => $idAgenciaDestino, ':ent' => (int) $cuenta['id_entidad_financiera'],
+                ':num' => $cuenta['num_cuenta_bancaria'], ':monto' => $monto, ':fec' => $fecCrea,
+            ]);
+
+            // Debita la caja de origen ya (clave DB), igual que el legacy.
+            DB::execute("
+                INSERT INTO saldo_caja (id_caja, saldo, fec_crea_saldo, conciliacion)
+                VALUES (:id, :saldo, NOW(), 'DB')
+            ", [':id' => $idCaja, ':saldo' => round(-$monto, 4)]);
+
+            $this->registrarLog($uuid, 'deposito_cuenta_envio', $idCaja, null, $codUsuario, $idAgencia, $idMoneda, $monto, $ip, [
+                'id_agencia_destino' => $idAgenciaDestino,
+                'id_entidad'         => (int) $cuenta['id_entidad_financiera'],
+                'num_cuenta'         => $cuenta['num_cuenta_bancaria'],
+                'fec_crea'           => $fecCrea,
+                'referencia'         => $referencia,
+                'glosa'              => $glosa,
+            ]);
+
+            return [
+                'success' => true,
+                'message' => 'Depósito enviado a la agencia destino. Queda en tránsito hasta que la agencia lo confirme.',
+                'data' => [
+                    'estado'             => 'P',
+                    'fec_crea'           => $fecCrea,
+                    'id_caja'            => $idCaja,
+                    'id_agencia_destino' => $idAgenciaDestino,
+                    'id_entidad'         => (int) $cuenta['id_entidad_financiera'],
+                    'num_cuenta'         => $cuenta['num_cuenta_bancaria'],
+                    'monto'              => $monto,
+                ],
+            ];
+        });
+    }
+
+    /** La agencia destino confirma la recepción: acredita su cuenta bancaria y asienta en contabilidad. */
+    public function confirmarDepositoCuenta(
+        int $idCaja, int $idAgenciaDestino, int $idEntidad, string $numCuenta, string $fecCrea,
+        int $idAgencia, int $codUsuario, ?string $comprobante, string $ip
+    ): array {
+        if ($idAgenciaDestino !== $idAgencia) {
+            return ['success' => false, 'message' => 'Solo la agencia destino puede confirmar el depósito.'];
+        }
+
+        $dep = DB::selectOne("
+            SELECT * FROM deposito_cuenta
+            WHERE id_caja = :caja AND id_agencia_destino = :agd AND id_entidad_financiera = :ent
+              AND num_cuenta_bancaria = :num AND fec_crea_deposito_cuenta_caja = :fec AND estado = 0
+            LIMIT 1
+        ", [':caja' => $idCaja, ':agd' => $idAgenciaDestino, ':ent' => $idEntidad, ':num' => $numCuenta, ':fec' => $fecCrea]);
+        if (!$dep) return ['success' => false, 'message' => 'El depósito no existe o ya fue completado/revertido.'];
+
+        $idMoneda = (int) DB::scalar("SELECT id_moneda FROM caja WHERE id_caja = :id", [':id' => $idCaja]);
+        $cuenta = $this->cuentaPorNumero($idAgenciaDestino, $idEntidad, $numCuenta, $idMoneda);
+        if (!$cuenta) return ['success' => false, 'message' => 'La cuenta bancaria de destino no existe o no está activa.'];
+
+        $monto = round((float) $dep['monto'], 4);
+
+        // Glosa exacta al legacy (origen = la agencia que confirma, como en registra_egreso_completo.php).
+        $agenciaOri = (string) DB::scalar("SELECT descripcion FROM agencia WHERE id_agencia = :id", [':id' => $idAgencia]);
+        $glosaMov = mb_strtoupper(trim(sprintf(
+            'DEPOSITO DE EFECTIVO DE LA %s EN %s %s %s',
+            $agenciaOri, $cuenta['entidad'], (string) $cuenta['tipo_cuenta_abr'], $cuenta['num_cuenta_bancaria']
+        )));
+
+        $fecMod = date('Y-m-d H:i:s');
+
+        DB::transaction(function () use (
+            $idCaja, $idAgenciaDestino, $idEntidad, $numCuenta, $fecCrea, $comprobante, $fecMod, $cuenta, $monto, $codUsuario, $glosaMov
+        ) {
+            $ok = DB::execute("
+                UPDATE deposito_cuenta
+                SET fec_mod_deposito_cuenta_caja = :fm, comprobante = :comp, fec_cmp_deposito_cuenta_caja = :fc, estado = 1
+                WHERE id_caja = :caja AND id_agencia_destino = :agd AND id_entidad_financiera = :ent
+                  AND num_cuenta_bancaria = :num AND fec_crea_deposito_cuenta_caja = :fec AND estado = 0
+            ", [
+                ':fm' => $fecMod, ':comp' => $comprobante ?: null, ':fc' => $fecMod,
+                ':caja' => $idCaja, ':agd' => $idAgenciaDestino, ':ent' => $idEntidad, ':num' => $numCuenta, ':fec' => $fecCrea,
+            ]);
+            if ($ok === 0) throw new \RuntimeException('El depósito fue completado en otra instancia.');
+
+            // Acredita la cuenta bancaria destino (clave DE), igual que el legacy.
+            $this->movimientoBanco($cuenta, $monto, 'DE', $codUsuario, $glosaMov);
+        });
+
+        // Asiento contable EXACTO al legacy; se escribe en `conta` FUERA de la transacción de `cgr`.
+        $asiento = $this->asientoDepositoCuenta($idAgencia, $idAgenciaDestino, $cuenta, $monto, $glosaMov, $comprobante, $fecMod);
+
+        $this->registrarLog(
+            $this->uuidDeterminista('cmp-dep', $idCaja, $numCuenta, $fecCrea), 'deposito_cuenta_recepcion',
+            null, null, $codUsuario, $idAgencia, (int) $cuenta['id_moneda'], $monto, $ip, [
+                'id_caja_origen'     => $idCaja,
+                'id_agencia_destino' => $idAgenciaDestino,
+                'num_cuenta'         => $numCuenta,
+                'fec_crea'           => $fecCrea,
+                'contabilizado'      => $asiento['contabilizado'] ?? false,
+                'idasiento'          => $asiento['idasiento'] ?? null,
+            ]
+        );
+
+        return [
+            'success' => true,
+            'message' => 'Depósito recibido y acreditado en la cuenta bancaria.',
+            'data' => [
+                'estado'          => 'A',
+                'monto'           => $monto,
+                'moneda'          => $cuenta['moneda'],
+                'contabilizado'   => $asiento['contabilizado'] ?? false,
+                'idasiento'       => $asiento['idasiento'] ?? null,
+                'numero_asiento'  => $asiento['numero'] ?? null,
+                'saldo_banco_nuevo' => $this->balance->saldoCuenta(
+                    (int) $cuenta['id_agencia'], (int) $cuenta['id_entidad_financiera'],
+                    $cuenta['num_cuenta_bancaria'], (int) $cuenta['id_moneda']
+                ),
+            ],
+        ];
+    }
+
+    /** El origen revierte un depósito en tránsito: devuelve el efectivo a la caja (clave RB). */
+    public function revertirDepositoCuenta(
+        int $idCaja, int $idAgenciaDestino, int $idEntidad, string $numCuenta, string $fecCrea,
+        int $idAgencia, int $codUsuario, string $ip
+    ): array {
+        $dep = DB::selectOne("
+            SELECT * FROM deposito_cuenta
+            WHERE id_caja = :caja AND id_agencia_destino = :agd AND id_entidad_financiera = :ent
+              AND num_cuenta_bancaria = :num AND fec_crea_deposito_cuenta_caja = :fec AND estado = 0
+            LIMIT 1
+        ", [':caja' => $idCaja, ':agd' => $idAgenciaDestino, ':ent' => $idEntidad, ':num' => $numCuenta, ':fec' => $fecCrea]);
+        if (!$dep) return ['success' => false, 'message' => 'El depósito no existe o ya fue completado/revertido.'];
+
+        $caja = DB::selectOne("SELECT id_agencia, id_moneda FROM caja WHERE id_caja = :id", [':id' => $idCaja]);
+        if (!$caja || (int) $caja['id_agencia'] !== $idAgencia) {
+            return ['success' => false, 'message' => 'Solo la agencia de origen puede revertir el depósito.'];
+        }
+
+        $monto = round((float) $dep['monto'], 4);
+
+        return DB::transaction(function () use ($idCaja, $idAgenciaDestino, $idEntidad, $numCuenta, $fecCrea, $monto, $idAgencia, $codUsuario, $caja, $ip) {
+            $ok = DB::execute("
+                UPDATE deposito_cuenta
+                SET fec_mod_deposito_cuenta_caja = NOW(), estado = 2
+                WHERE id_caja = :caja AND id_agencia_destino = :agd AND id_entidad_financiera = :ent
+                  AND num_cuenta_bancaria = :num AND fec_crea_deposito_cuenta_caja = :fec AND estado = 0
+            ", [':caja' => $idCaja, ':agd' => $idAgenciaDestino, ':ent' => $idEntidad, ':num' => $numCuenta, ':fec' => $fecCrea]);
+            if ($ok === 0) throw new \RuntimeException('El depósito cambió de estado en otra instancia.');
+
+            // Devuelve el efectivo a la caja (clave RB).
+            DB::execute("
+                INSERT INTO saldo_caja (id_caja, saldo, fec_crea_saldo, conciliacion)
+                VALUES (:id, :saldo, NOW(), 'RB')
+            ", [':id' => $idCaja, ':saldo' => round($monto, 4)]);
+
+            $this->registrarLog($this->uuidDeterminista('rev-dep', $idCaja, $numCuenta, $fecCrea), 'deposito_cuenta_reversion',
+                $idCaja, null, $codUsuario, $idAgencia, (int) $caja['id_moneda'], $monto, $ip, [
+                    'id_agencia_destino' => $idAgenciaDestino, 'num_cuenta' => $numCuenta, 'fec_crea' => $fecCrea,
+                ]);
+
+            return ['success' => true, 'message' => 'Depósito revertido; el efectivo volvió a la caja.', 'data' => ['estado' => 'X', 'monto' => $monto]];
+        });
+    }
+
+    /** Depósitos a cuentas Gambarte en tránsito: los que la agencia envió y los que debe recibir. */
+    public function depositosCuentaTransito(int $idAgencia, int $codUsuario): array
+    {
+        $enviados = DB::select("
+            SELECT d.*, (SELECT id_moneda FROM caja WHERE id_caja = d.id_caja) AS id_moneda,
+                   c.num_caja, c.id_agencia AS id_agencia_origen,
+                   ad.descripcion AS agencia_destino, ad.abreviatura AS agencia_destino_abr,
+                   ef.nombre_corto AS entidad, m.abreviatura AS moneda
+            FROM deposito_cuenta d
+            INNER JOIN caja c ON c.id_caja = d.id_caja
+            LEFT JOIN agencia ad ON ad.id_agencia = d.id_agencia_destino
+            LEFT JOIN entidad_financiera ef ON ef.id_entidad_financiera = d.id_entidad_financiera
+            LEFT JOIN moneda m ON m.id_moneda = (SELECT id_moneda FROM caja WHERE id_caja = d.id_caja)
+            WHERE c.id_agencia = :ag AND c.cod_usuario = :usr AND d.estado = 0
+            ORDER BY d.fec_crea_deposito_cuenta_caja DESC
+        ", [':ag' => $idAgencia, ':usr' => $codUsuario]);
+
+        $porRecibir = DB::select("
+            SELECT d.*, (SELECT id_moneda FROM caja WHERE id_caja = d.id_caja) AS id_moneda,
+                   c.num_caja, c.id_agencia AS id_agencia_origen,
+                   co.descripcion AS agencia_origen, co.abreviatura AS agencia_origen_abr,
+                   ad.descripcion AS agencia_destino, ad.abreviatura AS agencia_destino_abr,
+                   ef.nombre_corto AS entidad, m.abreviatura AS moneda
+            FROM deposito_cuenta d
+            INNER JOIN caja c ON c.id_caja = d.id_caja
+            LEFT JOIN agencia co ON co.id_agencia = c.id_agencia
+            LEFT JOIN agencia ad ON ad.id_agencia = d.id_agencia_destino
+            LEFT JOIN entidad_financiera ef ON ef.id_entidad_financiera = d.id_entidad_financiera
+            LEFT JOIN moneda m ON m.id_moneda = (SELECT id_moneda FROM caja WHERE id_caja = d.id_caja)
+            WHERE d.id_agencia_destino = :ag AND d.estado = 0
+            ORDER BY d.fec_crea_deposito_cuenta_caja DESC
+        ", [':ag' => $idAgencia]);
+
+        return ['enviados' => $enviados, 'por_recibir' => $porRecibir];
+    }
+
+    /** Cuenta bancaria por (agencia, entidad, número, moneda), sin conocer el tipo de cuenta. */
+    private function cuentaPorNumero(int $idAgencia, int $idEntidad, string $numCuenta, int $idMoneda): ?array
+    {
+        return DB::selectOne("
+            SELECT cb.*, ef.nombre_corto AS entidad, m.abreviatura AS moneda,
+                   tcb.abreviatura AS tipo_cuenta_abr
+            FROM cuenta_bancaria cb
+            INNER JOIN entidad_financiera ef ON ef.id_entidad_financiera = cb.id_entidad_financiera
+            INNER JOIN moneda m ON m.id_moneda = cb.id_moneda
+            LEFT JOIN tipo_cuenta_bancaria tcb ON tcb.id_tipo_cuenta_bancaria = cb.id_tipo_cuenta_bancaria
+            WHERE cb.id_agencia = :ag AND cb.id_entidad_financiera = :ent
+              AND cb.num_cuenta_bancaria = :num AND cb.id_moneda = :mon AND cb.estado = 'A'
+            LIMIT 1
+        ", [':ag' => $idAgencia, ':ent' => $idEntidad, ':num' => $numCuenta, ':mon' => $idMoneda]);
+    }
+
+    /** TC oficial COMPRA de USD (id_operacion = 1), como el legacy del depósito a cuenta. */
+    private function tipoCambioOficialCompra(): float
+    {
+        $v = DB::scalar("
+            SELECT valor FROM cotizacion_oficial
+            WHERE id_moneda = 1 AND id_operacion = 1 AND DATE(fec_crea_cotizacion_oficial) <= CURDATE()
+            ORDER BY fec_crea_cotizacion_oficial DESC LIMIT 1
+        ");
+        return $v ? (float) $v : 1.0;
+    }
+
+    /** uuid determinista para el log de una reversión (deposito_cuenta no tiene uuid propio). */
+    private function uuidDeterminista(string $base, int $idCaja, string $numCuenta, string $fecCrea): string
+    {
+        $h = md5($base . ':' . $idCaja . ':' . $numCuenta . ':' . $fecCrea);
+        return sprintf('%s-%s-%s-%s-%s', substr($h, 0, 8), substr($h, 8, 4), substr($h, 12, 4), substr($h, 16, 4), substr($h, 20, 12));
+    }
+
+    /**
+     * Asiento contable del depósito a cuenta Gambarte, EXACTO al legacy
+     * (registra_egreso_completo.php):
+     *   - DEBE  la subcuenta de la cuenta bancaria destino  (idconcepto = cod agencia destino, documento = comprobante)
+     *   - HABER 11101101 (BOB) / 11101201 (USD)             (idconcepto = cod agencia origen)
+     *   - debe/haber en BOB; debeme/haberme en USD; recargo = tasaconv = TC oficial compra
+     *   - co_asientos: tipodocumento 'T', idconcepto = cod agencia origen, numeración por agencia+mes
+     * Se escribe en `conta` FUERA de la transacción de `cgr`.
+     */
+    private function asientoDepositoCuenta(
+        int $idAgenciaOri, int $idAgenciaDes, array $cuenta, float $monto, string $glosaBase, ?string $comprobante, string $fecha
+    ): array {
+        try {
+            $ejercicio = date('Y');
+            $oficial = $this->tipoCambioOficialCompra();
+            $idMoneda = (int) $cuenta['id_moneda'];
+
+            if ($idMoneda === 2) {            // BOB
+                $uno = '11101101';
+                $montoBob = round($monto, 2);
+                $me = round($monto / ($oficial ?: 1.0), 2);
+            } else {                          // USD (id_moneda = 1)
+                $uno = '11101201';
+                $montoBob = round($monto * $oficial, 2);
+                $me = round($monto, 2);
+            }
+            $dos = (string) $cuenta['codsubcuenta'];
+
+            $codAgOri = (string) DB::scalar("SELECT cod_agencia FROM agencia WHERE id_agencia = :id", [':id' => $idAgenciaOri]);
+            $codAgDes = (string) DB::scalar("SELECT cod_agencia FROM agencia WHERE id_agencia = :id", [':id' => $idAgenciaDes]);
+
+            $subUno = $this->subcuenta($uno, $ejercicio);
+            $subDos = $this->subcuenta($dos, $ejercicio);
+            if (!$subUno || !$subDos) {
+                throw new \RuntimeException('No se pudieron resolver las subcuentas contables del depósito.');
+            }
+
+            $glosa = mb_strtoupper(trim($glosaBase) . ' SEGUN EXTRACTOS BANCARIOS');
+
+            $numero = ((int) DB::scalar("
+                SELECT COALESCE(MAX(numero), 0) FROM co_asientos
+                WHERE codejercicio = :ej AND idconcepto = :con AND tipodocumento = 'T' AND MONTH(fecha) = :mes
+            ", [':ej' => $ejercicio, ':con' => $codAgOri, ':mes' => (int) date('n', strtotime($fecha))], 'conta')) + 1;
+
+            DB::execute("
+                INSERT INTO co_asientos (codejercicio, concepto, editable, fecha, idconcepto, importe, numero, tipodocumento)
+                VALUES (:ej, :glosa, 0, :fecha, :con, :importe, :num, 'T')
+            ", [':ej' => $ejercicio, ':glosa' => $glosa, ':fecha' => $fecha, ':con' => $codAgOri, ':importe' => $montoBob, ':num' => $numero], 'conta');
+
+            $idasiento = (int) DB::scalar("SELECT LAST_INSERT_ID()", [], 'conta');
+
+            // DEBE: cuenta bancaria destino.
+            $this->partidaDepositoCuenta($idasiento, (int) $subDos['idsubcuenta'], $dos, $montoBob, $me, 0.0, 0.0, (string) ($comprobante ?: ''), $codAgDes, $oficial);
+            // HABER: 11101101 / 11101201 (origen).
+            $this->partidaDepositoCuenta($idasiento, (int) $subUno['idsubcuenta'], $uno, 0.0, 0.0, $montoBob, $me, '', $codAgOri, $oficial);
+
+            return ['contabilizado' => true, 'idasiento' => $idasiento, 'numero' => $numero, 'monto_bob' => $montoBob, 'tipo_cambio' => $oficial];
+        } catch (\Throwable $e) {
+            return ['contabilizado' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /** Una partida del asiento del depósito a cuenta, con las columnas y valores del legacy. */
+    private function partidaDepositoCuenta(
+        int $idasiento, int $idsub, string $codsub, float $debe, float $debeme, float $haber, float $haberme,
+        string $documento, string $idconcepto, float $tc
+    ): void {
+        DB::execute("
+            INSERT INTO co_partidas
+                (baseimponible, cifnif, coddivisa, codsubcuenta, concepto, debe, debeme, documento,
+                 haber, haberme, idasiento, idconcepto, idsubcuenta, iva, punteada, recargo, tasaconv)
+            VALUES (0, '', 'BOB', :cod, '', :debe, :debeme, :doc, :haber, :haberme, :ida, :con, :idsub, 0, 0, :rec, :tasa)
+        ", [
+            ':cod' => $codsub, ':debe' => $debe, ':debeme' => $debeme, ':doc' => $documento,
+            ':haber' => $haber, ':haberme' => $haberme, ':ida' => $idasiento, ':con' => $idconcepto,
+            ':idsub' => $idsub, ':rec' => $tc, ':tasa' => $tc,
+        ], 'conta');
+    }
+
     /**
      * Libro unificado de movimientos bancarios de la agencia.
      *

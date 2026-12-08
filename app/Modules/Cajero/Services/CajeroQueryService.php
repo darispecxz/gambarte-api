@@ -45,35 +45,36 @@ class CajeroQueryService
         $sesiones = $this->sesionesHoyLote($ids, $hoy);           // sesión del día por caja (pos_sesion_caja)
         $saldos   = $this->balance->saldoCajaLote($ids, $hoy);    // saldo disponible por caja
 
-        // Bóveda disponible por moneda (solo si hay alguna bóveda abierta hoy).
+        // Bóveda por moneda. Se carga SIEMPRE (no solo cuando hay apertura hoy)
+        // porque el saldo de bóveda se usa para ocultar al cajero las monedas
+        // que la agencia no maneja (saldo 0). `boveda_disponible` sigue
+        // calculándose solo con la bóveda abierta (es lo que habilita la apertura).
         $bovedaPorMoneda   = []; // id_moneda => ['id_boveda' => int, 'minimo' => float]
         $saldoBovedaPorId  = []; // id_boveda => float
-        if ($bovedaAbierta) {
-            $monedas = array_values(array_unique(array_map(static fn ($c) => (int) $c['id_moneda'], $cajas)));
-            if ($monedas) {
-                $ph = [];
-                $params = [':ag' => $idAgencia];
-                foreach ($monedas as $i => $m) {
-                    $k = ":m{$i}";
-                    $ph[] = $k;
-                    $params[$k] = $m;
-                }
-                $bovedas = DB::select(
-                    "SELECT id_boveda, id_moneda, minimo
-                       FROM boveda
-                      WHERE id_agencia = :ag AND id_moneda IN (" . implode(', ', $ph) . ")",
-                    $params
-                );
-                foreach ($bovedas as $b) {
-                    $m = (int) $b['id_moneda'];
-                    // Primera bóveda por moneda (equivale al selectOne unitario).
-                    if (!isset($bovedaPorMoneda[$m])) {
-                        $bovedaPorMoneda[$m] = ['id_boveda' => (int) $b['id_boveda'], 'minimo' => (float) $b['minimo']];
-                    }
-                }
-                $bovIds = array_map(static fn ($x) => $x['id_boveda'], array_values($bovedaPorMoneda));
-                $saldoBovedaPorId = $this->balance->saldoBovedaLote($bovIds, $hoy);
+        $monedas = array_values(array_unique(array_map(static fn ($c) => (int) $c['id_moneda'], $cajas)));
+        if ($monedas) {
+            $ph = [];
+            $params = [':ag' => $idAgencia];
+            foreach ($monedas as $i => $m) {
+                $k = ":m{$i}";
+                $ph[] = $k;
+                $params[$k] = $m;
             }
+            $bovedas = DB::select(
+                "SELECT id_boveda, id_moneda, minimo
+                   FROM boveda
+                  WHERE id_agencia = :ag AND id_moneda IN (" . implode(', ', $ph) . ")",
+                $params
+            );
+            foreach ($bovedas as $b) {
+                $m = (int) $b['id_moneda'];
+                // Primera bóveda por moneda (equivale al selectOne unitario).
+                if (!isset($bovedaPorMoneda[$m])) {
+                    $bovedaPorMoneda[$m] = ['id_boveda' => (int) $b['id_boveda'], 'minimo' => (float) $b['minimo']];
+                }
+            }
+            $bovIds = array_map(static fn ($x) => $x['id_boveda'], array_values($bovedaPorMoneda));
+            $saldoBovedaPorId = $this->balance->saldoBovedaLote($bovIds, $hoy);
         }
 
         foreach ($cajas as &$caja) {
@@ -82,18 +83,29 @@ class CajeroQueryService
             $caja['saldo_actual'] = $saldos[$idc] ?? 0.0;
             $caja['sesion_hoy']   = $this->sesionDesdePos($sesiones[$idc] ?? null);
 
+            $m = (int) $caja['id_moneda'];
+            $bovedaSaldo      = null;
             $bovedaDisponible = null;
-            if ($bovedaAbierta) {
-                $m = (int) $caja['id_moneda'];
-                if (isset($bovedaPorMoneda[$m])) {
-                    $saldoBoveda = $saldoBovedaPorId[$bovedaPorMoneda[$m]['id_boveda']] ?? 0.0;
-                    $bovedaDisponible = max(0, $saldoBoveda - $bovedaPorMoneda[$m]['minimo']);
+            if (isset($bovedaPorMoneda[$m])) {
+                $bovedaSaldo = $saldoBovedaPorId[$bovedaPorMoneda[$m]['id_boveda']] ?? 0.0;
+                if ($bovedaAbierta) {
+                    $bovedaDisponible = max(0, $bovedaSaldo - $bovedaPorMoneda[$m]['minimo']);
                 }
             }
+            $caja['boveda_saldo']      = $bovedaSaldo;
             $caja['boveda_disponible'] = $bovedaDisponible;
             $caja['boveda_abierta']    = $bovedaAbierta;
         }
         unset($caja);
+
+        // Solo monedas que la agencia realmente maneja: saldo de bóveda != 0.
+        // Se conservan las que ya tienen sesión hoy (abierta/cerrada) para no
+        // ocultarle al cajero una caja que todavía debe cerrar o reimprimir.
+        $cajas = array_values(array_filter($cajas, static function ($c) {
+            $tieneSaldo = $c['boveda_saldo'] !== null && abs((float) $c['boveda_saldo']) > 0.00001;
+            $enUsoHoy   = in_array($c['sesion_hoy']['estado'] ?? null, ['abierta', 'cerrada'], true);
+            return $tieneSaldo || $enUsoHoy;
+        }));
 
         return $cajas;
     }
