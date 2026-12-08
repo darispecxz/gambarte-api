@@ -270,6 +270,121 @@ class CajeroSessionService
         });
     }
 
+    /**
+     * Apertura ATÓMICA de todas las monedas de una caja física.
+     *
+     * Abre todas las monedas (`$operaciones`) dentro de UNA SOLA transacción:
+     * si una sola falla (fondos de bóveda, caja ya abierta, error de BD, etc.)
+     * se lanza una excepción y se revierte TODO — no queda ninguna moneda
+     * abierta a medias. Devuelve un mensaje claro indicando el motivo.
+     *
+     * @param array $operaciones [['id_caja'=>int, 'montos'=>array], ...]
+     */
+    public function aperturaLote(int $codUsuario, int $idAgencia, array $operaciones, string $ip, ?string $uuid = null): array
+    {
+        $operaciones = array_values(array_filter($operaciones, fn($o) => (int) ($o['id_caja'] ?? 0) > 0));
+        if (empty($operaciones)) {
+            return ['success' => false, 'message' => 'No se recibió ninguna caja para abrir'];
+        }
+
+        $uuidBase = $uuid ?: $this->uuid();
+
+        try {
+            $resultados = DB::transaction(function () use ($codUsuario, $idAgencia, $operaciones, $ip, $uuidBase) {
+                $acc = [];
+                foreach ($operaciones as $op) {
+                    $idCaja = (int) $op['id_caja'];
+                    $montos = is_array($op['montos'] ?? null) ? $op['montos'] : [];
+
+                    // uuid determinístico por caja: un reintento (p.ej. tras 401)
+                    // con el mismo lote reproduce el mismo uuid y aplica replay
+                    // en vez de fallar con "ya abierta".
+                    $r = $this->apertura($codUsuario, $idAgencia, $idCaja, $montos, $ip, $this->uuidLote($uuidBase, $idCaja));
+
+                    if (!($r['success'] ?? false)) {
+                        // Rompe la transacción completa → rollback de todo el lote.
+                        throw new \RuntimeException($r['message'] ?? 'Error desconocido al abrir la caja');
+                    }
+                    $acc[] = $r['data'];
+                }
+                return $acc;
+            });
+        } catch (\RuntimeException $e) {
+            return [
+                'success' => false,
+                'message' => 'No se abrió ninguna caja. La operación fue revertida: ' . $e->getMessage(),
+            ];
+        }
+
+        return [
+            'success' => true,
+            'message' => 'Todas las monedas se abrieron correctamente',
+            'data'    => ['uuid' => $uuidBase, 'cajas' => $resultados],
+        ];
+    }
+
+    /**
+     * Cierre ATÓMICO de todas las monedas de una caja física.
+     *
+     * Cada operación puede ser un cierre normal o un cierre-con-apertura
+     * (moneda extra recibida durante la jornada: `es_extra => true`). Todo se
+     * ejecuta en UNA transacción: si una falla, se revierte el lote completo.
+     *
+     * @param array $operaciones [['id_caja'=>int, 'montos'=>array, 'es_extra'=>bool], ...]
+     */
+    public function cierreLote(int $codUsuario, int $idAgencia, array $operaciones, string $ip, string $justificacion = '', ?string $uuid = null): array
+    {
+        $operaciones = array_values(array_filter($operaciones, fn($o) => (int) ($o['id_caja'] ?? 0) > 0));
+        if (empty($operaciones)) {
+            return ['success' => false, 'message' => 'No se recibió ninguna caja para cerrar'];
+        }
+
+        $uuidBase = $uuid ?: $this->uuid();
+
+        try {
+            $resultados = DB::transaction(function () use ($codUsuario, $idAgencia, $operaciones, $ip, $justificacion, $uuidBase) {
+                $acc = [];
+                foreach ($operaciones as $op) {
+                    $idCaja = (int) $op['id_caja'];
+                    $montos = is_array($op['montos'] ?? null) ? $op['montos'] : [];
+                    $esExtra = (bool) ($op['es_extra'] ?? false);
+                    $cajaUuid = $this->uuidLote($uuidBase, $idCaja);
+
+                    $r = $esExtra
+                        ? $this->cierreConApertura($codUsuario, $idAgencia, $idCaja, $montos, $ip, $cajaUuid)
+                        : $this->cierre($codUsuario, $idAgencia, $idCaja, $montos, $ip, $justificacion, $cajaUuid);
+
+                    if (!($r['success'] ?? false)) {
+                        throw new \RuntimeException($r['message'] ?? 'Error desconocido al cerrar la caja');
+                    }
+                    $acc[] = $r['data'];
+                }
+                return $acc;
+            });
+        } catch (\RuntimeException $e) {
+            return [
+                'success' => false,
+                'message' => 'No se cerró ninguna caja. La operación fue revertida: ' . $e->getMessage(),
+            ];
+        }
+
+        return [
+            'success' => true,
+            'message' => 'Todas las monedas se cerraron correctamente',
+            'data'    => ['uuid' => $uuidBase, 'cajas' => $resultados],
+        ];
+    }
+
+    /** uuid determinístico por caja derivado del uuid del lote (idempotencia en reintentos). */
+    private function uuidLote(string $base, int $idCaja): string
+    {
+        $h = md5($base . ':' . $idCaja);
+        return sprintf(
+            '%s-%s-%s-%s-%s',
+            substr($h, 0, 8), substr($h, 8, 4), substr($h, 12, 4), substr($h, 16, 4), substr($h, 20, 12)
+        );
+    }
+
     private function calcularTotalMontos(array $montos): float
     {
         $total = 0.0;

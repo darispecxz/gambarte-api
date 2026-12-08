@@ -37,7 +37,9 @@ Route::prefix('cajero')->middleware(['jwt', 'role:1,2,4,6'])->group(function () 
 
     // Sesión de caja
     Route::post('/apertura',        [CajeroController::class, 'apertura']);
+    Route::post('/apertura-lote',   [CajeroController::class, 'aperturaLote']);
     Route::post('/cierre',          [CajeroController::class, 'cierre']);
+    Route::post('/cierre-lote',     [CajeroController::class, 'cierreLote']);
     Route::post('/cierre-con-apertura', [CajeroController::class, 'cierreConApertura']);
     Route::get('/reporte-caja/{idCaja}/{tipo}', [CajeroController::class, 'reporteCaja'])->where('idCaja', '[0-9]+')->where('tipo', 'apertura|cierre');
 

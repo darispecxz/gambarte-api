@@ -278,6 +278,80 @@ class BankingOpsController extends ApiController
     }
 
     // ═══════════════════════════════════════════════════════════════════
+    //  Depósitos a cuentas de otra agencia (en tránsito)
+    // ═══════════════════════════════════════════════════════════════════
+
+    /** Depósitos a cuentas Gambarte en tránsito: enviados por esta agencia y por recibir. */
+    public function depositosCuentaTransito(Request $request): JsonResponse
+    {
+        $data = $this->service->depositosCuentaTransito($this->agencia($request), $this->usuario($request));
+        return $this->ok($data);
+    }
+
+    /** Envía efectivo de la caja a la cuenta bancaria de otra agencia (queda en tránsito). */
+    public function depositoCuenta(Request $request): JsonResponse
+    {
+        $idCaja           = (int) $request->input('id_caja');
+        $idAgenciaDestino = (int) $request->input('id_agencia_destino');
+        $idEntidad        = (int) $request->input('id_entidad');
+        $numCuenta        = trim((string) $request->input('num_cuenta', ''));
+        $monto            = (float) $request->input('monto');
+        $uuid             = trim((string) $request->input('uuid', ''));
+
+        if (!$idCaja)           return $this->error('id_caja es requerido.', 400);
+        if (!$idAgenciaDestino) return $this->error('id_agencia_destino es requerido.', 400);
+        if (!$idEntidad || $numCuenta === '') return $this->error('La cuenta bancaria de destino es requerida.', 400);
+        if ($monto <= 0)        return $this->error('El monto debe ser mayor a 0.', 400);
+        if ($uuid === '')       return $this->error('El identificador de la operación (uuid) es requerido.', 400);
+
+        $result = $this->service->enviarDepositoCuenta(
+            $idCaja, $this->agencia($request), $this->usuario($request), $idAgenciaDestino,
+            $idEntidad, $numCuenta, $monto,
+            $request->input('referencia'), $request->input('glosa'),
+            $uuid, $request->ip()
+        );
+
+        return $result['success']
+            ? $this->ok($result['data'], $result['message'])
+            : $this->error($result['message'], 422);
+    }
+
+    /** La agencia destino confirma la recepción del depósito. */
+    public function confirmarDepositoCuenta(Request $request): JsonResponse
+    {
+        $result = $this->service->confirmarDepositoCuenta(
+            (int) $request->input('id_caja'),
+            (int) $request->input('id_agencia_destino'),
+            (int) $request->input('id_entidad'),
+            trim((string) $request->input('num_cuenta', '')),
+            trim((string) $request->input('fec_crea', '')),
+            $this->agencia($request), $this->usuario($request),
+            $request->input('comprobante'), $request->ip()
+        );
+
+        return $result['success']
+            ? $this->ok($result['data'], $result['message'])
+            : $this->error($result['message'], 422);
+    }
+
+    /** El origen revierte un depósito en tránsito (devuelve el efectivo a la caja). */
+    public function revertirDepositoCuenta(Request $request): JsonResponse
+    {
+        $result = $this->service->revertirDepositoCuenta(
+            (int) $request->input('id_caja'),
+            (int) $request->input('id_agencia_destino'),
+            (int) $request->input('id_entidad'),
+            trim((string) $request->input('num_cuenta', '')),
+            trim((string) $request->input('fec_crea', '')),
+            $this->agencia($request), $this->usuario($request), $request->ip()
+        );
+
+        return $result['success']
+            ? $this->ok($result['data'], $result['message'])
+            : $this->error($result['message'], 422);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
     //  Cheques
     // ═══════════════════════════════════════════════════════════════════
 

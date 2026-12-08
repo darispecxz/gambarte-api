@@ -88,6 +88,62 @@ class CajeroController extends ApiController
         return $this->ok($result['data'], $result['message']);
     }
 
+    public function aperturaLote(Request $request): JsonResponse
+    {
+        $claims     = $this->claims($request);
+        $codUsuario = $claims['user']['cod_usuario'];
+        $idAgencia  = $claims['agencia']['id_agencia'];
+
+        $operaciones = $request->input('operaciones', []);
+        if (!is_array($operaciones) || empty($operaciones)) {
+            return $this->error('Parámetro operaciones debe ser un array no vacío', 400);
+        }
+
+        $uuid = trim((string) $request->input('uuid', ''));
+        $result = $this->session->aperturaLote(
+            $codUsuario,
+            $idAgencia,
+            $operaciones,
+            $request->ip(),
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
+        );
+
+        if (!$result['success']) {
+            return $this->error($result['message'], 422);
+        }
+
+        return $this->ok($result['data'], $result['message']);
+    }
+
+    public function cierreLote(Request $request): JsonResponse
+    {
+        $claims     = $this->claims($request);
+        $codUsuario = $claims['user']['cod_usuario'];
+        $idAgencia  = $claims['agencia']['id_agencia'];
+
+        $operaciones = $request->input('operaciones', []);
+        if (!is_array($operaciones) || empty($operaciones)) {
+            return $this->error('Parámetro operaciones debe ser un array no vacío', 400);
+        }
+        $justificacion = (string) $request->input('justificacion_diferencia', '');
+
+        $uuid = trim((string) $request->input('uuid', ''));
+        $result = $this->session->cierreLote(
+            $codUsuario,
+            $idAgencia,
+            $operaciones,
+            $request->ip(),
+            $justificacion,
+            CajeroSessionService::esUuidValido($uuid) ? $uuid : null
+        );
+
+        if (!$result['success']) {
+            return $this->error($result['message'], 422);
+        }
+
+        return $this->ok($result['data'], $result['message']);
+    }
+
     public function cierre(Request $request): JsonResponse
     {
         $claims     = $this->claims($request);
