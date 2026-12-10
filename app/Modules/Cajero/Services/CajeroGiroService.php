@@ -1364,11 +1364,13 @@ class CajeroGiroService
 
     // ─── Historial de giros ─────────────────────────────────────────────
 
-    public function historialGiros(int $codUsuario, int $idAgencia, string $desde, string $hasta, ?int $estado = null, ?string $codigo = null): array
+    public function historialGiros(int $codUsuario, int $idAgencia, string $desde, string $hasta, ?int $estado = null, ?string $codigo = null, bool $soloPagados = false): array
     {
         $params = [':ag' => $idAgencia, ':desde' => $desde, ':hasta' => $hasta];
-        $where = "(g.id_agencia_origen = :ag OR g.id_agencia_destino = :ag2) AND DATE(g.fec_crea_giro) BETWEEN :desde AND :hasta";
-        $params[':ag2'] = $idAgencia;
+        $where = $soloPagados
+            ? "pg.id_agencia = :ag AND DATE(pg.fec_crea_pago) BETWEEN :desde AND :hasta"
+            : "(g.id_agencia_origen = :ag OR g.id_agencia_destino = :ag2) AND DATE(g.fec_crea_giro) BETWEEN :desde AND :hasta";
+        if (!$soloPagados) $params[':ag2'] = $idAgencia;
 
         if ($estado !== null) {
             $where .= " AND g.estado = :estado";
@@ -1398,8 +1400,11 @@ class CajeroGiroService
                        CONCAT(d.nombres, ' ', d.ape_pat, ' ', COALESCE(d.ape_mat, '')) AS destinatario,
                        ao.descripcion AS agencia_origen, ad.descripcion AS agencia_destino,
                        cbg.numero_cuenta AS banco_cuenta, ef.descripcion AS banco_nombre,
-                       u.login_usu AS operador
+                       u.login_usu AS operador,
+                       pg.id_pago, pg.fec_crea_pago
                 FROM giro g
+                LEFT JOIN pago pg ON pg.codigo = g.codigo
+                    AND pg.id_operacion = " . self::ID_OPERACION_GIRO . " AND pg.id_tipo_pago = 1
                 LEFT JOIN usuario_financiero uf ON uf.id = g.usuario_financiero_id
                 LEFT JOIN destinatario d ON d.id_destinatario = g.id_destinatario
                 LEFT JOIN moneda m ON m.id_moneda = g.mon_rec
@@ -1410,7 +1415,7 @@ class CajeroGiroService
                 LEFT JOIN trabajador t ON t.cod_trab = g.cod_usuario
                 LEFT JOIN usuario u ON u.cod_trab = t.cod_trab
                 WHERE {$where}
-                ORDER BY g.fec_crea_giro DESC";
+                ORDER BY " . ($soloPagados ? 'pg.fec_crea_pago' : 'g.fec_crea_giro') . " DESC";
 
         $rows = DB::select($sql, $params);
         $estadoMap = [0 => 'PENDIENTE', 1 => 'PAGADO', 2 => 'DEVUELTO', 3 => 'ANULADO'];
@@ -1441,6 +1446,8 @@ class CajeroGiroService
             'usuarioFinancieroId' => (int) ($r['usuario_financiero_id'] ?? 0),
             'tieneComplemento'    => (int) ($r['tiene_complemento'] ?? 0),
             'operador'            => $r['operador'] ?? null,
+            'idPago'              => isset($r['id_pago']) ? (int) $r['id_pago'] : null,
+            'fechaPago'           => $r['fec_crea_pago'] ?? null,
         ], $rows);
     }
 

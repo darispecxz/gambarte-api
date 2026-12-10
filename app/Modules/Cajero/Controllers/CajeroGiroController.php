@@ -240,6 +240,20 @@ class CajeroGiroController extends ApiController
         return $this->ok($records);
     }
 
+    /** Reporte de giros efectivamente pagados en la agencia. */
+    public function reportePagos(Request $request): JsonResponse
+    {
+        $claims    = $this->claims($request);
+        $desde     = $request->query('desde', date('Y-m-d'));
+        $hasta     = $request->query('hasta', $desde);
+        $codigo    = $request->query('codigo') ?: null;
+        $idAgencia = $claims['agencia']['id_agencia'];
+
+        return $this->ok($this->service->historialGiros(
+            (int) $claims['user']['cod_usuario'], $idAgencia, $desde, $hasta, 1, $codigo, true
+        ));
+    }
+
     public function comprobantePdf(int $id)
     {
         $result = $this->service->comprobantePdf($id);
