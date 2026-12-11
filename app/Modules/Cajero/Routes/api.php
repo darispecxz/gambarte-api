@@ -131,6 +131,7 @@ Route::prefix('cajero')->middleware(['jwt', 'role:1,2,4,6'])->group(function () 
          ->where('codigo', '[0-9]+');
     Route::get('/giros-pendientes',          [CajeroGiroController::class, 'pendientes']);
     Route::get('/historial-giro',            [CajeroGiroController::class, 'historial']);
+    Route::get('/reporte-pagos-giro',        [CajeroGiroController::class, 'reportePagos']);
     Route::get('/agencias-destino',          [CajeroGiroController::class, 'agenciasDestino']);
     Route::get('/entidades-financieras',     [CajeroGiroController::class, 'entidadesFinancieras']);
     Route::get('/destinatarios-giro',        [CajeroGiroController::class, 'destinatariosPorRemitente']);

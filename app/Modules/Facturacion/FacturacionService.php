@@ -8,7 +8,6 @@ class FacturacionService
 {
     private const NIT_EMPRESA       = 335846029;
     private const RAZON_SOCIAL      = 'GIROS Y REMESAS DE DINERO GAMBARTE BOLIVIA S.R.L.';
-    private const CODIGO_AMBIENTE   = 2; // 1=produccion, 2=piloto
     private const CODIGO_MODALIDAD  = 1; // electronica en linea
     private const CODIGO_SISTEMA    = '77561E848953107B25A2FFE';
     private const TIPO_FACTURA_DOC  = 2; // sin derecho a credito fiscal
@@ -29,6 +28,23 @@ class FacturacionService
     public function __construct()
     {
         $this->siat = new SiatClient();
+    }
+
+    /**
+     * Codigo de ambiente SIAT: 1 produccion, 2 pruebas/piloto.
+     * Se configura por entorno para que el payload, incluida una factura en
+     * contingencia que se guarda para envio posterior, conserve el ambiente
+     * correcto.
+     */
+    private function codigoAmbiente(): int
+    {
+        $codigoAmbiente = (int) config('siat.codigo_ambiente', 1);
+
+        if (!in_array($codigoAmbiente, [1, 2], true)) {
+            throw new \RuntimeException('SIAT_CODIGO_AMBIENTE debe ser 1 (produccion) o 2 (pruebas).');
+        }
+
+        return $codigoAmbiente;
     }
 
     /**
@@ -110,11 +126,17 @@ class FacturacionService
         $tipoDocCliente = (int) $clienteFacturacion['tipo_doc_cgr'];
 
         $tipoDocSIN = SiatUtilidades::documentoIdentidadCGRtoSIN($tipoDocCliente);
+        // La expedicion (CB, LP, OTRO, etc.) no es el complemento del
+        // documento. Si un CI trae un complemento real, por ejemplo
+        // 1234567-1A, se separa para el contrato SIAT.
+        [$numeroDocumento, $complementoDoc] = SiatUtilidades::getCIComplemento(
+            $documentoCliente,
+            $tipoDocCliente
+        );
+        $documentoCliente = $numeroDocumento ?? $documentoCliente;
         $codigoCliente = SiatUtilidades::generarCodigoCliente($nombreCliente, $documentoCliente);
-        $complementoDoc = DB::scalar(
-            "SELECT abreviatura FROM expedicion WHERE id_expedicion = :exp",
-            [':exp' => (int) ($cambioData['id_expedicion'] ?? 0)]
-        ) ?: null;
+
+        $codigoAmbiente = $this->codigoAmbiente();
 
         $ahora = date('Y-m-d H:i:s');
         $fechaEmision = SiatUtilidades::fechaHoraSIN($ahora);
@@ -124,7 +146,7 @@ class FacturacionService
         $codigoExcepcion = null;
         if ($tipoDocSIN === 5) { // NIT
             $nitResp = $this->siat->verificarNit([
-                'codigoAmbiente'      => self::CODIGO_AMBIENTE,
+                'codigoAmbiente'      => $codigoAmbiente,
                 'codigoModalidad'     => self::CODIGO_MODALIDAD,
                 'codigoSistema'       => self::CODIGO_SISTEMA,
                 'nit'                 => self::NIT_EMPRESA,
@@ -148,7 +170,7 @@ class FacturacionService
 
         // 10. Construir payload factura
         $facturaPayload = [
-            'codigoAmbiente'       => self::CODIGO_AMBIENTE,
+            'codigoAmbiente'       => $codigoAmbiente,
             'codigoDocumentoSector' => $codigoDocumentoSector,
             'codigoEmision'        => 1, // EN_LINEA
             'codigoModalidad'      => self::CODIGO_MODALIDAD,
@@ -205,7 +227,8 @@ class FacturacionService
                 'unidadMedida'       => self::UNIDAD_MEDIDA_SERVICIO,
                 'precioUnitario'     => round($tipoCambio, 5),
                 'montoDescuento'     => 0,
-                'subtotal'           => round($montoTotalRaw, 5),
+                // El contrato del facturador SIAT usa esta capitalizacion.
+                'subTotal'           => round($montoTotalRaw, 5),
             ]],
         ];
 
@@ -220,6 +243,7 @@ class FacturacionService
             (int) $puntoVenta['codigo_punto_venta'],
             $puntoVenta['codigo_control']
         );
+        $facturaPayload['cabecera']['cuf'] = $cuf;
 
         // 12. Enviar al servicio Java SIAT
         $tipoEmisionFinal = 1; // EN_LINEA
@@ -237,6 +261,8 @@ class FacturacionService
         } else {
             // Contingencia: cambiar a FUERA_DE_LINEA, regenerar CUF
             $tipoEmisionFinal = 2; // FUERA_DE_LINEA
+            $facturaPayload['codigoEmision'] = 2;
+            $facturaPayload['fueraLinea'] = true;
             $cuf = SiatUtilidades::generarCuf(
                 $fechaRaw,
                 (int) $puntoVenta['sucursal'],
@@ -247,6 +273,7 @@ class FacturacionService
                 (int) $puntoVenta['codigo_punto_venta'],
                 $puntoVenta['codigo_control']
             );
+            $facturaPayload['cabecera']['cuf'] = $cuf;
             // Estado para facturas emitidas FUERA_DE_LINEA.
             //
             // Debe ser 'POR_PROCESAR': es el valor que busca el proceso que
