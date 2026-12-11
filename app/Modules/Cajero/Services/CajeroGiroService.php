@@ -1573,18 +1573,23 @@ class CajeroGiroService
     {
         return DB::selectOne("
             SELECT g.*,
-                uf.nombres, uf.ape_pat, uf.ape_mat,
+                uf.nombres, uf.ape_pat, uf.ape_mat, uf.num_doc_identidad AS remitente_doc,
                 uf.imprimir_formulario, uf.imprimir_resultado_control,
                 d.nombres AS dest_nombres, d.ape_pat AS dest_ape_pat, d.ape_mat AS dest_ape_mat,
                 m.abreviatura AS moneda,
-                ao.descripcion AS agencia_origen,
-                ad.descripcion AS agencia_destino
+                ao.descripcion AS agencia_origen, ao.cod_agencia AS cod_agencia_origen,
+                ad.descripcion AS agencia_destino,
+                u.login_usu AS cajero,
+                td.abreviatura AS tipo_doc_dest, ex.abreviatura AS expedicion_dest
             FROM giro g
             JOIN usuario_financiero uf ON uf.id = g.usuario_financiero_id
             JOIN destinatario d ON d.id_destinatario = g.id_destinatario
             JOIN moneda m ON m.id_moneda = g.mon_rec
             JOIN agencia ao ON ao.id_agencia = g.id_agencia_origen
             LEFT JOIN agencia ad ON ad.id_agencia = g.id_agencia_destino
+            LEFT JOIN usuario u ON u.cod_usuario = g.cod_usuario
+            LEFT JOIN tipo_doc_identidad td ON td.id_tipo_doc_identidad = d.id_tipo_doc_identidad_d
+            LEFT JOIN expedicion ex ON ex.id_expedicion = d.id_expedicion_d
             WHERE g.id_giro = :id
         ", [':id' => $idGiro]);
     }
@@ -1683,41 +1688,21 @@ HTML;
 
     private function renderGiroPdf(array $data, string $title, string $filename, string $status): array
     {
-        $escape = function ($value) {
-            return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES, 'UTF-8');
-        };
-        $money = function ($value) {
-            return number_format((float) ($value ?? 0), 2, '.', ',');
-        };
-        $sender = trim(($data['nombres'] ?? '') . ' ' . ($data['ape_pat'] ?? '') . ' ' . ($data['ape_mat'] ?? ''));
-        $recipient = trim(($data['dest_nombres'] ?? '') . ' ' . ($data['dest_ape_pat'] ?? '') . ' ' . ($data['dest_ape_mat'] ?? ''));
-        $date = (string) ($data['fec_crea_giro'] ?? '');
-        $formattedDate = $date ? date('d/m/Y H:i', strtotime($date)) : '';
-        $codigo = $escape($data['codigo'] ?? '');
-        $status = $escape($status);
-
-        $html = "<!doctype html><html><head><meta charset='utf-8'><style>
-            @page { margin: 8mm; } body { font-family: DejaVu Sans, sans-serif; font-size: 10px; color: #17212b; }
-            .head { text-align:center; border-bottom:2px solid #ef7d00; padding-bottom:8px; } h1 { font-size:14px; margin:0; color:#ef7d00; } .brand { font-weight:bold; margin-top:4px; }
-            .status { text-align:center; background:#e9f8ef; color:#16733a; padding:6px; margin:10px 0; font-weight:bold; } table { width:100%; border-collapse:collapse; } td { padding:5px 3px; border-bottom:1px solid #e7e7e7; } td:first-child { color:#64748b; width:43%; } td:last-child { text-align:right; font-weight:bold; }
-            .footer { margin-top:16px; text-align:center; font-size:8px; color:#64748b; } .code { font-size:16px; color:#ef7d00; font-weight:bold; }
-        </style></head><body><div class='head'><h1>{$title}</h1><div class='brand'>GAMBARTE BOLIVIA · Giros y Remesas de Dinero</div><div class='code'>CÓDIGO #{$codigo}</div></div>
-        <div class='status'>{$status}</div><table>
-          <tr><td>Fecha</td><td>" . $escape($formattedDate) . "</td></tr>
-          <tr><td>Remitente</td><td>" . $escape(mb_strtoupper($sender)) . "</td></tr>
-          <tr><td>Beneficiario</td><td>" . $escape(mb_strtoupper($recipient)) . "</td></tr>
-          <tr><td>Agencia de origen</td><td>" . $escape($data['agencia_origen'] ?? '') . "</td></tr>
-          <tr><td>Agencia de destino</td><td>" . $escape($data['agencia_destino'] ?? '') . "</td></tr>
-          <tr><td>Monto</td><td>" . $money($data['monto'] ?? 0) . " " . $escape($data['moneda'] ?? 'BOB') . "</td></tr>
-        </table><div class='footer'>Documento generado electrónicamente · Conserve este comprobante para futuras consultas.</div></body></html>";
-
-        $options = new \Dompdf\Options();
-        $options->set('isRemoteEnabled', false);
-        $options->set('defaultFont', 'DejaVu Sans');
-        $pdf = new \Dompdf\Dompdf($options);
-        $pdf->loadHtml($html, 'UTF-8');
-        $pdf->setPaper([0, 0, 226.77, 600], 'portrait');
-        $pdf->render();
+        $e = fn ($v) => htmlspecialchars((string) ($v ?? ''), ENT_QUOTES, 'UTF-8');
+        $n = fn ($v) => number_format((float) ($v ?? 0), 2, '.', ',');
+        $fecha = new \DateTime($data['fec_crea_giro']);
+        $codigo = $e($data['codigo']);
+        $remitente = $e(trim(($data['nombres'] ?? '') . ' ' . ($data['ape_pat'] ?? '') . ' ' . ($data['ape_mat'] ?? '')));
+        $beneficiario = $e(trim(($data['dest_nombres'] ?? '') . ' ' . ($data['dest_ape_pat'] ?? '') . ' ' . ($data['dest_ape_mat'] ?? '')));
+        $docBeneficiario = $e(trim(($data['tipo_doc_dest'] ?? '') . ' ' . ($data['num_doc_identidad_d'] ?? '') . ' ' . ($data['expedicion_dest'] ?? '')));
+        $logoPath = public_path('images/logo_texto.png');
+        $logo = file_exists($logoPath) ? 'data:image/png;base64,' . base64_encode(file_get_contents($logoPath)) : '';
+        $qr = $this->generarQrPagoBase64("https://www.gambarte.com.bo/giro/{$data['codigo']}");
+        $html = <<<HTML
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{size:72mm 280mm;margin:2mm}body{font-family:'Courier New',Courier,monospace;font-size:11px;margin:0;width:68mm;color:#000;line-height:1.3}.center{text-align:center}.logo{width:48mm;display:block;margin:0 auto 2px}.site,.phone{font-size:10px;text-align:center;margin:1px 0}.title{font-size:14px;font-weight:bold;text-align:center;margin:4px 0;letter-spacing:1px}.sep{border-top:1px solid #000;margin:2px 0}.subtitle,.section{text-align:center;font-size:10px;font-weight:bold;margin:2px 0}.section{font-size:11px;border-bottom:1px solid #000;margin:4px 0 1px;padding-bottom:1px}.code,.t,.t4,.sign{width:100%;border-collapse:collapse}.code{margin:2px 0}.code td{width:50%;vertical-align:middle}.qr{text-align:right;padding-right:2mm}.qr img{width:23mm;height:23mm}.number{font-weight:bold;padding-left:2mm}.number .lbl{font-size:12px;font-style:italic;text-decoration:underline}.number .val{font-size:22px}.t{table-layout:fixed}.t td,.t4 td{padding:1px 0;vertical-align:top;word-wrap:break-word}.lb{font-weight:bold;text-align:left;width:50%}.vr{text-align:right}.sign{margin-top:35px;font-size:11px}.sign td{text-align:center;width:50%;padding:0 4px}.line{border-bottom:1px solid #000;height:1px;margin-bottom:2px}.note{font-size:8px;margin-top:3px;text-align:center}</style></head><body><div class="center"><img src="{$logo}" class="logo" alt="Gambarte"><div class="site">www.gambarte.com.bo</div><div class="phone">TELEFONO DE CONTACTO: 68355517</div><div class="title">COMPROBANTE DE ENVIO</div></div><div class="sep"></div><table class="code"><tr><td class="qr"><img src="{$qr}" alt="QR"></td><td class="number"><div class="lbl">CODIGO</div><div class="val">{$codigo}</div></td></tr></table><div class="sep"></div><div class="subtitle">ENVIO DE GIRO NACIONAL<br>AGENCIA {$e($data['agencia_origen'])}</div><div class="sep"></div><table class="t4"><tr><td class="lb" style="width:18%">FECHA</td><td style="width:32%">{$fecha->format('d-m-Y')}</td><td class="lb" style="width:15%">HORA</td><td style="width:35%">{$fecha->format('H:i:s')}</td></tr><tr><td class="lb">CAGR</td><td>{$e($data['cod_agencia_origen'])}</td><td class="lb">OPE</td><td>{$e($data['cajero'])}</td></tr></table><div class="section">REMITENTE</div><table class="t"><tr><td class="lb">NOMBRE</td><td>{$remitente}</td></tr><tr><td class="lb">DOCUMENTO</td><td>{$e($data['remitente_doc'])}</td></tr><tr><td class="lb">ORIGEN</td><td>{$e($data['agencia_origen'])}</td></tr></table><div class="section">BENEFICIARIO</div><table class="t"><tr><td class="lb">NOMBRE</td><td>{$beneficiario}</td></tr><tr><td class="lb">DOCUMENTO</td><td>{$docBeneficiario}</td></tr><tr><td class="lb">DESTINO</td><td>{$e($data['agencia_destino'])}</td></tr></table><div class="section">DETALLE DEL ENVIO</div><table class="t"><tr><td class="lb">MONTO [{$e($data['moneda'])}]</td><td class="vr">{$n($data['monto'])}</td></tr><tr><td class="lb">COMISION [BOB]</td><td class="vr">{$n($data['comision_bob'])}</td></tr><tr><td class="lb">TOTAL [BOB]</td><td class="vr">{$n($data['total_bob'])}</td></tr></table><div class="sep"></div><table class="sign"><tr><td><div class="line"></div>CAJERO</td><td><div class="line"></div>REMITENTE</td></tr></table><div class="note">ESTE DOCUMENTO ES UN COMPROBANTE DE ENVIO DE GIRO NACIONAL</div></body></html>
+HTML;
+        $options = new \Dompdf\Options(); $options->set('isRemoteEnabled', true); $options->set('isHtml5ParserEnabled', true); $options->set('defaultFont', 'Courier');
+        $pdf = new \Dompdf\Dompdf($options); $pdf->loadHtml($html, 'UTF-8'); $pdf->setPaper([0, 0, 204.09, 793.70], 'portrait'); $pdf->render();
         return ['binary' => $pdf->output(), 'filename' => $filename];
     }
 
