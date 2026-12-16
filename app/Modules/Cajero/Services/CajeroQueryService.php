@@ -42,7 +42,12 @@ class CajeroQueryService
 
         // Carga en lote (número constante de consultas, sin N+1):
         $ids      = array_map(static fn ($c) => (int) $c['id_caja'], $cajas);
-        $sesiones = $this->sesionesHoyLote($ids, $hoy);           // sesión del día por caja (pos_sesion_caja)
+        // El estado del día (sin_abrir/abierta/cerrada) se deriva de los arqueos
+        // 'A'/'C' de `saldo_caja`, NO de `pos_sesion_caja`: esa tabla es un espejo
+        // que puede desincronizarse (cajas que figuran sin apertura aunque tengan
+        // 'A', provocando "compra y cierre sin apertura"). `saldo_caja` es la
+        // fuente real que escribe la apertura ('A') y el cierre ('C').
+        $arqueos  = $this->arqueosHoyLote($ids, $hoy);            // 'A'/'C' del día por caja
         $saldos   = $this->balance->saldoCajaLote($ids, $hoy);    // saldo disponible por caja
 
         // Bóveda por moneda. Se carga SIEMPRE (no solo cuando hay apertura hoy)
@@ -81,7 +86,7 @@ class CajeroQueryService
             $idc = (int) $caja['id_caja'];
 
             $caja['saldo_actual'] = $saldos[$idc] ?? 0.0;
-            $caja['sesion_hoy']   = $this->sesionDesdePos($sesiones[$idc] ?? null);
+            $caja['sesion_hoy']   = $this->sesionDesdeArqueo($arqueos[$idc] ?? null);
 
             $m = (int) $caja['id_moneda'];
             $bovedaSaldo      = null;
@@ -174,6 +179,78 @@ class CajeroQueryService
             'estado'         => 'abierta',
             'saldo_apertura' => (float) $sesion['saldo_apertura'],
             'hora_apertura'  => $sesion['hora_apertura'],
+        ];
+    }
+
+    /**
+     * Arqueos de apertura ('A') y cierre ('C') del día por caja, leídos de
+     * `saldo_caja` (fuente real), en una sola consulta.
+     *
+     * Devuelve [id_caja => ['A' => ['saldo'=>float,'fec'=>string], 'C' => [...]]].
+     * Si hubiera más de una fila por tipo (no debería), gana la más reciente.
+     *
+     * @param int[] $ids
+     */
+    private function arqueosHoyLote(array $ids, string $fecha): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $ids)));
+        if (!$ids) {
+            return [];
+        }
+
+        $ph = [];
+        $params = [':fecha' => $fecha];
+        foreach ($ids as $i => $v) {
+            $k = ":id{$i}";
+            $ph[] = $k;
+            $params[$k] = $v;
+        }
+
+        $rows = DB::select(
+            "SELECT id_caja, conciliacion, saldo, fec_crea_saldo
+               FROM saldo_caja
+              WHERE id_caja IN (" . implode(', ', $ph) . ")
+                AND DATE(fec_crea_saldo) = :fecha
+                AND conciliacion IN ('A', 'C')
+              ORDER BY fec_crea_saldo ASC",
+            $params
+        );
+
+        $out = [];
+        foreach ($rows as $r) {
+            // ASC + sobrescritura → gana el arqueo más reciente por tipo y caja.
+            $out[(int) $r['id_caja']][$r['conciliacion']] = [
+                'saldo' => (float) $r['saldo'],
+                'fec'   => $r['fec_crea_saldo'],
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Construye el estado del día a partir de los arqueos 'A'/'C' de `saldo_caja`.
+     *   · con 'C' → cerrada     · con 'A' sin 'C' → abierta     · sin 'A' → sin_abrir
+     */
+    private function sesionDesdeArqueo(?array $arq): array
+    {
+        if (!$arq || !isset($arq['A'])) {
+            return ['estado' => 'sin_abrir'];
+        }
+
+        if (isset($arq['C'])) {
+            return [
+                'estado'         => 'cerrada',
+                'saldo_apertura' => $arq['A']['saldo'],
+                'hora_apertura'  => $arq['A']['fec'],
+                'saldo_cierre'   => $arq['C']['saldo'],
+                'hora_cierre'    => $arq['C']['fec'],
+            ];
+        }
+
+        return [
+            'estado'         => 'abierta',
+            'saldo_apertura' => $arq['A']['saldo'],
+            'hora_apertura'  => $arq['A']['fec'],
         ];
     }
 

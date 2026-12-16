@@ -287,6 +287,16 @@ class CajeroSessionService
             return ['success' => false, 'message' => 'No se recibió ninguna caja para abrir'];
         }
 
+        // TODAS las monedas de la caja física se abren con 'A'. El formulario solo
+        // envía las monedas disponibles en bóveda (con arqueo); aquí agregamos el
+        // resto de monedas de la(s) misma(s) caja(s) física(s) para abrirlas en 0.
+        // Así cada moneda queda con apertura y se evita el desbalance "se abren
+        // menos monedas de las que se cierran".
+        $fecha = date('Y-m-d');
+        $operaciones = $this->completarMonedasFaltantes(
+            $codUsuario, $idAgencia, $operaciones, $fecha, 'apertura'
+        );
+
         $uuidBase = $uuid ?: $this->uuid();
 
         try {
@@ -339,6 +349,15 @@ class CajeroSessionService
             return ['success' => false, 'message' => 'No se recibió ninguna caja para cerrar'];
         }
 
+        // Se cierran TODAS las monedas abiertas de la caja física. El formulario
+        // solo envía las monedas con saldo != 0 (o BOB si todo está en 0); aquí
+        // agregamos el resto de monedas abiertas hoy (con 'A' y sin 'C') para
+        // cerrarlas en 0. Así nunca queda una moneda abierta sin cerrar.
+        $fecha = date('Y-m-d');
+        $operaciones = $this->completarMonedasFaltantes(
+            $codUsuario, $idAgencia, $operaciones, $fecha, 'cierre'
+        );
+
         $uuidBase = $uuid ?: $this->uuid();
 
         try {
@@ -383,6 +402,139 @@ class CajeroSessionService
             '%s-%s-%s-%s-%s',
             substr($h, 0, 8), substr($h, 8, 4), substr($h, 12, 4), substr($h, 16, 4), substr($h, 20, 12)
         );
+    }
+
+    /**
+     * Agrega al lote las monedas de la(s) caja(s) física(s) que faltan, para que
+     * TODAS queden con 'A' (apertura) o 'C' (cierre), aunque el formulario solo
+     * haya enviado algunas.
+     *
+     * - modo 'apertura': agrega las monedas de la misma caja física que NO vienen
+     *   en el lote y que NO tienen aún apertura hoy, con montos vacíos (abren en 0).
+     * - modo 'cierre': agrega las monedas abiertas hoy (con 'A' y sin 'C') que NO
+     *   vienen en el lote, con montos vacíos (cierran en 0) y es_extra=false.
+     *
+     * La caja física se identifica por `num_caja` + agencia + usuario; se incluyen
+     * todas sus monedas (filas de `caja`). Es idempotente: no reabre/recierra las
+     * que ya tienen su arqueo.
+     *
+     * @param array  $operaciones lote original
+     * @param string $modo        'apertura' | 'cierre'
+     * @return array lote expandido
+     */
+    private function completarMonedasFaltantes(int $codUsuario, int $idAgencia, array $operaciones, string $fecha, string $modo): array
+    {
+        $providedIds = array_values(array_unique(array_map(fn($o) => (int) $o['id_caja'], $operaciones)));
+        if (!$providedIds) {
+            return $operaciones;
+        }
+
+        $todas = $this->monedasDeCajasFisicas($codUsuario, $idAgencia, $providedIds);
+        if (!$todas) {
+            return $operaciones;
+        }
+
+        $conApertura = $this->cajasConArqueoHoy($todas, $fecha, 'A');
+        $conCierre   = $this->cajasConArqueoHoy($todas, $fecha, 'C');
+        $providedSet = array_flip($providedIds);
+
+        foreach ($todas as $idc) {
+            if (isset($providedSet[$idc])) {
+                continue; // ya viene en el lote (con su arqueo)
+            }
+            if ($modo === 'apertura') {
+                if (in_array($idc, $conApertura, true)) {
+                    continue; // ya abierta hoy
+                }
+                $operaciones[] = ['id_caja' => $idc, 'montos' => []];
+            } else { // cierre
+                if (!in_array($idc, $conApertura, true)) {
+                    continue; // sin apertura hoy → nada que cerrar
+                }
+                if (in_array($idc, $conCierre, true)) {
+                    continue; // ya cerrada hoy
+                }
+                $operaciones[] = ['id_caja' => $idc, 'montos' => [], 'es_extra' => false];
+            }
+        }
+
+        return $operaciones;
+    }
+
+    /**
+     * IDs de todas las monedas (filas de `caja`) de las cajas físicas (num_caja)
+     * a las que pertenecen las id_caja dadas, para el usuario/agencia.
+     *
+     * @param int[] $idCajas
+     * @return int[]
+     */
+    private function monedasDeCajasFisicas(int $codUsuario, int $idAgencia, array $idCajas): array
+    {
+        [$in, $params] = $this->inPlaceholders($idCajas);
+        $params[':u']  = $codUsuario;
+        $params[':ag'] = $idAgencia;
+
+        $rows = DB::select(
+            "SELECT id_caja
+               FROM caja
+              WHERE num_caja IN (
+                        SELECT num_caja FROM caja
+                         WHERE id_caja IN ({$in})
+                           AND cod_usuario = :u AND id_agencia = :ag AND id_tipo_unidad = 2
+                    )
+                AND cod_usuario = :u AND id_agencia = :ag
+                AND estado = 'A' AND id_tipo_unidad = 2",
+            $params
+        );
+
+        return array_map(static fn($r) => (int) $r['id_caja'], $rows);
+    }
+
+    /**
+     * De una lista de cajas, cuáles tienen hoy un arqueo del tipo indicado
+     * ('A' apertura o 'C' cierre) en `saldo_caja`.
+     *
+     * @param int[] $ids
+     * @return int[]
+     */
+    private function cajasConArqueoHoy(array $ids, string $fecha, string $tipo): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $ids)));
+        if (!$ids) {
+            return [];
+        }
+        [$in, $params] = $this->inPlaceholders($ids);
+        $params[':f']    = $fecha;
+        $params[':tipo'] = $tipo;
+
+        $rows = DB::select(
+            "SELECT DISTINCT id_caja FROM saldo_caja
+              WHERE id_caja IN ({$in})
+                AND conciliacion = :tipo
+                AND DATE(fec_crea_saldo) = :f",
+            $params
+        );
+
+        return array_map(static fn($r) => (int) $r['id_caja'], $rows);
+    }
+
+    /**
+     * Placeholders `:id0, :id1, ...` para un IN y su mapa de parámetros.
+     *
+     * @param int[] $ids
+     * @return array{0:string,1:array<string,int>}
+     */
+    private function inPlaceholders(array $ids): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $ids)));
+        $ph = [];
+        $params = [];
+        foreach ($ids as $i => $v) {
+            $k = ":id{$i}";
+            $ph[] = $k;
+            $params[$k] = $v;
+        }
+        return [implode(', ', $ph), $params];
     }
 
     private function calcularTotalMontos(array $montos): float

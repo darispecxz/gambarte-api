@@ -12,53 +12,51 @@ class CajeroCajaReportService
     public function pdf(int $idCaja, int $usuario, int $agencia, string $tipo): array
     {
         $tipoArqueo = $tipo === 'cierre' ? 2 : 1;
-        $sesion = DB::selectOne("SELECT s.*, c.num_caja, m.abreviatura moneda, a.descripcion agencia, u.login_usu usuario_login,
-                TRIM(CONCAT(COALESCE(t.nom_trab, ''), ' ', COALESCE(t.ape_pat_trab, ''), ' ', COALESCE(t.ape_mat_trab, ''))) cajero_nombre
-            FROM pos_sesion_caja s JOIN caja c ON c.id_caja=s.id_caja JOIN moneda m ON m.id_moneda=s.id_moneda
-            JOIN agencia a ON a.id_agencia=s.id_agencia
-            LEFT JOIN usuario u ON u.cod_usuario=s.cod_usuario LEFT JOIN trabajador t ON t.cod_trab=u.cod_trab
-            WHERE s.id_caja=:c AND s.cod_usuario=:u AND s.id_agencia=:a AND s.fecha=CURDATE() LIMIT 1",
+
+        // Estado y horas del día se leen de los arqueos 'A'/'C' de `saldo_caja`
+        // (fuente real de apertura/cierre), NO de `pos_sesion_caja`. Así el acta
+        // respalda toda caja con apertura registrada, sin depender del espejo
+        // pos_sesion_caja (que puede desincronizarse).
+        $sesion = DB::selectOne("SELECT c.id_caja, c.num_caja, c.id_moneda, c.id_agencia,
+                c.cod_usuario, m.abreviatura moneda, a.descripcion agencia, u.login_usu usuario_login,
+                TRIM(CONCAT(COALESCE(t.nom_trab, ''), ' ', COALESCE(t.ape_pat_trab, ''), ' ', COALESCE(t.ape_mat_trab, ''))) cajero_nombre,
+                CURDATE() AS fecha,
+                (SELECT sa.fec_crea_saldo FROM saldo_caja sa
+                   WHERE sa.id_caja=c.id_caja AND sa.conciliacion='A' AND DATE(sa.fec_crea_saldo)=CURDATE()
+                   ORDER BY sa.fec_crea_saldo DESC LIMIT 1) AS hora_apertura,
+                (SELECT sa.saldo FROM saldo_caja sa
+                   WHERE sa.id_caja=c.id_caja AND sa.conciliacion='A' AND DATE(sa.fec_crea_saldo)=CURDATE()
+                   ORDER BY sa.fec_crea_saldo DESC LIMIT 1) AS saldo_apertura,
+                (SELECT scc.fec_crea_saldo FROM saldo_caja scc
+                   WHERE scc.id_caja=c.id_caja AND scc.conciliacion='C' AND DATE(scc.fec_crea_saldo)=CURDATE()
+                   ORDER BY scc.fec_crea_saldo DESC LIMIT 1) AS hora_cierre,
+                (SELECT scc.saldo FROM saldo_caja scc
+                   WHERE scc.id_caja=c.id_caja AND scc.conciliacion='C' AND DATE(scc.fec_crea_saldo)=CURDATE()
+                   ORDER BY scc.fec_crea_saldo DESC LIMIT 1) AS saldo_cierre,
+                CASE WHEN EXISTS(SELECT 1 FROM saldo_caja scx
+                        WHERE scx.id_caja=c.id_caja AND scx.conciliacion='C' AND DATE(scx.fec_crea_saldo)=CURDATE())
+                     THEN 'cerrada' ELSE 'abierta' END AS estado
+            FROM caja c
+            JOIN moneda m ON m.id_moneda=c.id_moneda
+            JOIN agencia a ON a.id_agencia=c.id_agencia
+            LEFT JOIN usuario u ON u.cod_usuario=c.cod_usuario
+            LEFT JOIN trabajador t ON t.cod_trab=u.cod_trab
+            WHERE c.id_caja=:c AND c.cod_usuario=:u AND c.id_agencia=:a
+              AND EXISTS(SELECT 1 FROM saldo_caja sax
+                    WHERE sax.id_caja=c.id_caja AND sax.conciliacion='A' AND DATE(sax.fec_crea_saldo)=CURDATE())
+            LIMIT 1",
             [':c'=>$idCaja, ':u'=>$usuario, ':a'=>$agencia]);
-        // Las cajas abiertas antes de incorporar pos_sesion_caja aún tienen el
-        // arqueo de apertura en saldo_caja. El panel las reconoce como abiertas,
-        // por lo que el reporte también debe poder respaldarlas.
-        $sesionLegacy = false;
-        if (!$sesion && $tipo === 'apertura') {
-            $sesion = DB::selectOne("SELECT c.id_caja, c.num_caja, c.id_moneda, c.id_agencia,
-                    :usuario AS cod_usuario, DATE(sc.fec_crea_saldo) AS fecha, 'abierta' AS estado,
-                    sc.saldo AS saldo_apertura, NULL AS saldo_cierre, NULL AS saldo_esperado,
-                    NULL AS diferencia, sc.fec_crea_saldo AS hora_apertura, NULL AS hora_cierre,
-                    m.abreviatura moneda, a.descripcion agencia, u.login_usu usuario_login,
-                    TRIM(CONCAT(COALESCE(t.nom_trab, ''), ' ', COALESCE(t.ape_pat_trab, ''), ' ', COALESCE(t.ape_mat_trab, ''))) cajero_nombre
-                FROM saldo_caja sc
-                JOIN caja c ON c.id_caja=sc.id_caja
-                JOIN moneda m ON m.id_moneda=c.id_moneda
-                JOIN agencia a ON a.id_agencia=c.id_agencia
-                LEFT JOIN usuario u ON u.cod_usuario=:u
-                LEFT JOIN trabajador t ON t.cod_trab=u.cod_trab
-                WHERE sc.id_caja=:c AND c.id_agencia=:a
-                  AND sc.conciliacion='A' AND DATE(sc.fec_crea_saldo)=CURDATE()
-                ORDER BY sc.fec_crea_saldo DESC LIMIT 1",
-                [':c'=>$idCaja, ':u'=>$usuario, ':usuario'=>$usuario, ':a'=>$agencia]);
-            $sesionLegacy = (bool) $sesion;
-        }
         if (!$sesion) throw new \RuntimeException('No existe una sesión de caja para la fecha actual.');
         if ($tipo === 'cierre' && $sesion['estado'] !== 'cerrada') throw new \RuntimeException('La caja aún no fue cerrada.');
 
-        // Monedas que operó la caja (orden estable por abreviatura).
-        $sesionesMoneda = $sesionLegacy
-            ? DB::select("SELECT m.id_moneda, m.abreviatura moneda, m.descripcion moneda_desc,
-                    sc.saldo AS saldo_apertura, NULL AS saldo_cierre, NULL AS saldo_esperado, NULL AS diferencia
-                FROM saldo_caja sc
-                JOIN caja c ON c.id_caja=sc.id_caja
+        // Monedas que operó la caja física hoy: todas las que tienen apertura ('A')
+        // en `saldo_caja` (orden estable por abreviatura).
+        $sesionesMoneda = DB::select("SELECT DISTINCT m.id_moneda, m.abreviatura moneda, m.descripcion moneda_desc
+                FROM caja c
                 JOIN moneda m ON m.id_moneda=c.id_moneda
+                JOIN saldo_caja sc ON sc.id_caja=c.id_caja
+                     AND sc.conciliacion='A' AND DATE(sc.fec_crea_saldo)=CURDATE()
                 WHERE c.num_caja=:n AND c.cod_usuario=:u AND c.id_agencia=:a
-                  AND sc.conciliacion='A' AND DATE(sc.fec_crea_saldo)=CURDATE()
-                ORDER BY m.abreviatura", [':n'=>$sesion['num_caja'], ':u'=>$usuario, ':a'=>$agencia])
-            : DB::select("SELECT m.id_moneda, m.abreviatura moneda, m.descripcion moneda_desc,
-                    s.saldo_apertura, s.saldo_cierre, s.saldo_esperado, s.diferencia
-                FROM pos_sesion_caja s JOIN caja c ON c.id_caja=s.id_caja JOIN moneda m ON m.id_moneda=s.id_moneda
-                WHERE c.num_caja=:n AND s.cod_usuario=:u AND s.id_agencia=:a AND s.fecha=CURDATE()
                 ORDER BY m.abreviatura", [':n'=>$sesion['num_caja'], ':u'=>$usuario, ':a'=>$agencia]);
 
         // Monedas únicas en el orden en que se mostrarán.
