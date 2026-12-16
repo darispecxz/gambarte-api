@@ -4,6 +4,7 @@ namespace App\Modules\Cajero\Services;
 
 use App\Modules\Shared\Database\RawConnection as DB;
 use App\Modules\Facturacion\FacturacionService;
+use Illuminate\Support\Facades\Http;
 
 class CajeroRemesaService
 {
@@ -38,6 +39,82 @@ class CajeroRemesaService
     private function chileSyncPausado(): bool
     {
         return filter_var(env('CHILE_SYNC_PAUSADO', true), FILTER_VALIDATE_BOOLEAN);
+    }
+
+    // ─── Sincronización de pagos con Chile (web service /ws/ws.php) ─────
+    // Replica el flujo del sistema legacy: el pago en el POS se notifica al
+    // corresponsal (Chile) llamando al web service, que es quien actualiza el
+    // estado de la remesa con su propia lógica. Comandos (idénticos al legacy):
+    //   3  pago CGR efectivo   (id_operacion == 4)
+    //   5  pago SIG            (otros id_operacion)
+    //   12 preproceso depósito (estado → En Proceso)
+    //   15 confirmación depósito (pago acreditado)
+    //   16 reversión de preproceso
+    private const WS_PAGO_CGR          = 3;
+    private const WS_PAGO_SIG          = 5;
+    private const WS_PREPROCESO        = 12;
+    private const WS_CONFIRMA_DEPOSITO = 15;
+    private const WS_REVERSION         = 16;
+
+    /**
+     * Invoca el web service de Chile con el comando indicado, tal como el
+     * legacy (POST con `t` = base64("comando|codigo")). Devuelve true solo si
+     * Chile respondió correctamente (HTTP 2xx sin marcador de error).
+     */
+    private function notificarChileWs(int $comando, int $codigo): bool
+    {
+        $chileApiUrl = rtrim((string) env('CHILE_API_URL', 'https://cgr.gambarte.cl'), '/');
+        $t = base64_encode("{$comando}|{$codigo}");
+
+        $response = Http::asForm()
+            ->timeout(self::CHILE_API_TIMEOUT)
+            ->withOptions(['verify' => false])
+            ->post("{$chileApiUrl}/ws/ws.php", ['t' => $t]);
+
+        if (!$response->successful()) {
+            return false;
+        }
+
+        // El legacy no valida el cuerpo, pero sus endpoints usan el prefijo "-"
+        // (p.ej. "-1|...") para señalar errores; lo tratamos como no sincronizado.
+        $body = trim((string) $response->body());
+        return $body === '' || $body[0] !== '-';
+    }
+
+    /**
+     * Notifica el pago a Chile vía ws.php y, si la sincronización está pausada
+     * o falla, encola el intento en pos_sync_chile_pendiente para reintento.
+     * Devuelve true si Chile confirmó la operación en línea.
+     */
+    private function sincronizarPagoChile(int $codigo, int $comando, int $estadoFallback): bool
+    {
+        if ($this->chileSyncPausado()) {
+            $this->encolarSyncChile($codigo, $comando, $estadoFallback);
+            return false;
+        }
+
+        try {
+            if ($this->notificarChileWs($comando, $codigo)) {
+                return true;
+            }
+        } catch (\Throwable $e) {
+            report($e);
+        }
+
+        $this->encolarSyncChile($codigo, $comando, $estadoFallback);
+        return false;
+    }
+
+    private function encolarSyncChile(int $codigo, int $comando, int $estado): void
+    {
+        DB::execute("
+            INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
+            VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
+        ", [
+            ':codigo'  => $codigo,
+            ':payload' => json_encode(['comando' => $comando, 'estado' => $estado]),
+            ':fecha'   => date('Y-m-d H:i:s'),
+        ]);
     }
 
     private const PARAM_COTIZACION_VALIDEZ_HORAS = 'cotizacion_remesa_validez_horas';
@@ -4236,31 +4313,10 @@ HTML;
         $procesadas = [];
         foreach ($preparables as $item) {
             $codigo = $item['codigo'];
-            try {
-                if ($this->chileSyncPausado()) {
-                    DB::execute("
-                        INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
-                        VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
-                    ", [
-                        ':codigo' => $codigo,
-                        ':payload' => json_encode(['estado' => 7]),
-                        ':fecha' => $fecha,
-                    ]);
-                } else {
-                    DB::execute("UPDATE tmp_reporte_remesa SET estado = 7 WHERE codigo = :c AND estado = 0", [':c' => $codigo], 'chile');
-                }
-                $procesadas[] = $codigo;
-            } catch (\Throwable $e) {
-                DB::execute("
-                    INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
-                    VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
-                ", [
-                    ':codigo' => $codigo,
-                    ':payload' => json_encode(['estado' => 7]),
-                    ':fecha' => $fecha,
-                ]);
-                $procesadas[] = $codigo;
-            }
+            // El preproceso local ya está confirmado; notificamos a Chile el
+            // estado "En Proceso" vía ws.php (comando 12). Si falla, se encola.
+            $this->sincronizarPagoChile($codigo, self::WS_PREPROCESO, 7);
+            $procesadas[] = $codigo;
         }
 
         return [
@@ -4616,39 +4672,18 @@ HTML;
             return $resultado;
         }
 
-        // 7. Sincronizar con Chile
-        $nuevoEstadoChile = ($resultado['preproceso'] ?? false) ? 7 : 1;
-        $chileSynced = false;
-        $syncPausado = $this->chileSyncPausado();
-
-        if ($syncPausado) {
-            DB::execute("
-                INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
-                VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
-            ", [
-                ':codigo'  => $codigo,
-                ':payload' => json_encode(['estado' => $nuevoEstadoChile]),
-                ':fecha'   => date('Y-m-d H:i:s'),
-            ]);
+        // 7. Sincronizar con Chile vía ws.php (igual que el legacy).
+        if ($resultado['preproceso'] ?? false) {
+            // Depósito: la remesa queda "En Proceso" hasta confirmar el depósito.
+            $comando = self::WS_PREPROCESO;
+            $estadoFallback = 7;
         } else {
-            try {
-                DB::execute("
-                    UPDATE tmp_reporte_remesa SET estado = :estado WHERE codigo = :c
-                ", [':estado' => $nuevoEstadoChile, ':c' => $codigo], 'chile');
-                $chileSynced = true;
-            } catch (\Throwable $e) {
-                DB::execute("
-                    INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
-                    VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
-                ", [
-                    ':codigo'  => $codigo,
-                    ':payload' => json_encode(['estado' => $nuevoEstadoChile]),
-                    ':fecha'   => date('Y-m-d H:i:s'),
-                ]);
-            }
+            // Efectivo: pago inmediato. CGR usa el comando 3; SIG el comando 5.
+            $comando = $idOperacion === 4 ? self::WS_PAGO_CGR : self::WS_PAGO_SIG;
+            $estadoFallback = 1;
         }
 
-        $resultado['data']['chile_synced'] = $chileSynced;
+        $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, $comando, $estadoFallback);
         return $resultado;
     }
 
@@ -4851,39 +4886,103 @@ HTML;
             return $resultado;
         }
 
-        // Sincronizar con Chile: estado 7 → 1
-        $chileSynced = false;
-        $syncPausado = $this->chileSyncPausado();
+        // Sincronizar con Chile vía ws.php: confirmación de depósito (comando 15).
+        $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, self::WS_CONFIRMA_DEPOSITO, 1);
+        return $resultado;
+    }
 
-        if ($syncPausado) {
-            DB::execute("
-                INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
-                VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
-            ", [
-                ':codigo'  => $codigo,
-                ':payload' => json_encode(['estado' => 1]),
-                ':fecha'   => date('Y-m-d H:i:s'),
-            ]);
-        } else {
-            try {
-                DB::execute("
-                    UPDATE tmp_reporte_remesa SET estado = 1 WHERE codigo = :c
-                ", [':c' => $codigo], 'chile');
-                $chileSynced = true;
-            } catch (\Throwable $e) {
-                DB::execute("
-                    INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
-                    VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
-                ", [
-                    ':codigo'  => $codigo,
-                    ':payload' => json_encode(['estado' => 1]),
-                    ':fecha'   => date('Y-m-d H:i:s'),
-                ]);
-            }
+    /**
+     * Revierte un preproceso de depósito que quedó "En Proceso" sin confirmarse,
+     * liberando la remesa para que vuelva a estar pendiente. Replica el legacy
+     * (revierte_preproceso.php): el preproceso local pasa a estado 2 (revertido)
+     * y se notifica a Chile con el comando 16 (estado 7 → 0).
+     */
+    public function revertirPreproceso(
+        int $codUsuario, string $loginUsuario, int $idAgencia,
+        int $codigo, string $ip, string $uuid
+    ): array {
+        // Idempotencia
+        $existente = DB::selectOne(
+            "SELECT id_referencia FROM pos_operacion_log WHERE uuid = :uuid",
+            [':uuid' => $uuid]
+        );
+        if ($existente) {
+            return ['success' => true, 'message' => 'Reversión ya registrada.', 'data' => ['codigo' => $codigo]];
         }
 
-        $resultado['data']['chile_synced'] = $chileSynced;
-        return $resultado;
+        if (!$this->isBovedaAbierta($idAgencia)) {
+            return ['success' => false, 'message' => 'La bóveda no está abierta.'];
+        }
+        if (!$this->tieneSesionAbierta($codUsuario)) {
+            return ['success' => false, 'message' => 'No tiene ninguna caja abierta.'];
+        }
+
+        // Verificar que exista un preproceso activo para esta remesa.
+        $pp = DB::selectOne("
+            SELECT pp.id_caja, pp.codigo, c.id_moneda
+            FROM preproceso pp
+            JOIN caja c ON c.id_caja = pp.id_caja
+            WHERE pp.codigo = :c AND pp.estado = 0
+            LIMIT 1
+        ", [':c' => $codigo]);
+
+        if (!$pp) {
+            return ['success' => false, 'message' => 'No existe un preproceso activo para esta remesa.'];
+        }
+
+        // No permitir revertir si el depósito ya fue pagado.
+        $pagoDuplicado = DB::selectOne("
+            SELECT fec_crea_pago FROM pago
+            WHERE codigo = :c AND id_tipo_pago = 1 AND id_operacion IN (4, 7, 8, 16)
+            LIMIT 1
+        ", [':c' => $codigo]);
+        if ($pagoDuplicado) {
+            return ['success' => false, 'message' => 'Esta remesa ya tiene un pago registrado; no se puede revertir.'];
+        }
+
+        $fecha = date('Y-m-d H:i:s');
+        $idCaja = (int) $pp['id_caja'];
+        $idMoneda = (int) ($pp['id_moneda'] ?? 2);
+
+        DB::transaction(function () use ($codigo, $idAgencia, $codUsuario, $idCaja, $idMoneda, $ip, $uuid, $fecha) {
+            // Revertir el preproceso local (estado 2 = revertido, igual que el legacy).
+            DB::execute("
+                UPDATE preproceso SET estado = 2, fec_mod_preproceso = :fecha
+                WHERE codigo = :c AND estado = 0
+            ", [':fecha' => $fecha, ':c' => $codigo]);
+
+            // Trazar la reversión.
+            DB::execute("
+                INSERT INTO pos_operacion_log (
+                    uuid, tipo_operacion, id_referencia, tabla_referencia,
+                    id_caja, cod_usuario, id_agencia, id_moneda,
+                    monto_total, monto_total_bob, estado, ip_origen, metadata, created_at
+                ) VALUES (
+                    :uuid, 'revertir_preproceso', :codigo, 'preproceso',
+                    :id_caja, :usr, :ag, :mon,
+                    0, 0, 'completado', :ip, :meta, :fecha
+                )
+            ", [
+                ':uuid'    => $uuid,
+                ':codigo'  => $codigo,
+                ':id_caja' => $idCaja,
+                ':usr'     => $codUsuario,
+                ':ag'      => $idAgencia,
+                ':mon'     => $idMoneda,
+                ':ip'      => $ip,
+                ':meta'    => json_encode(['codigo' => $codigo, 'tipo' => 'revertir_preproceso']),
+                ':fecha'   => $fecha,
+            ]);
+        });
+
+        // Sincronizar con Chile vía ws.php: reversión de preproceso (comando 16, estado 7 → 0).
+        $chileSynced = $this->sincronizarPagoChile($codigo, self::WS_REVERSION, 0);
+
+        return [
+            'success' => true,
+            'message' => 'Preproceso revertido. La remesa vuelve a estar pendiente.',
+            'data'    => ['codigo' => $codigo, 'chile_synced' => $chileSynced],
+        ];
     }
 
     public function preprocesosActivos(int $idAgencia): array
@@ -5192,29 +5291,39 @@ HTML;
             return ['success' => false, 'message' => 'No se encontró un pago registrado para esta remesa.'];
         }
 
-        $formaPago = (int) $pago['id_forma_pago'];
-        $subdir = $formaPago === 2 ? 'deposito' : 'efectivo';
+        // El sistema legacy (CGR) lee SIEMPRE boletas/{codigo}/deposito.{pdf|jpg}
+        // (imprime_comprobante.php / control_comprobante.php), sea efectivo o
+        // depósito. Guardamos con esa misma convención y en la misma carpeta
+        // compartida (CGR_PUBLIC_PATH) para que la boleta subida desde el POS se
+        // vea también en la conciliación del legacy, sin modificar el legacy.
+        $subdir = 'deposito';
 
-        $root = env('CGR_PUBLIC_PATH', '/home/u752765750/domains/cgr.owl-tech.net/public_html');
+        $root = rtrim((string) env('CGR_PUBLIC_PATH', '/home/u752765750/domains/cgr.owl-tech.net/public_html'), '/');
         $dir = $root . '/boletas/' . $codigo;
         if (!is_dir($dir)) {
             mkdir($dir, 0755, true);
         }
 
         $ext = strtolower($file->getClientOriginalExtension());
+        if ($ext === 'jpeg') {
+            $ext = 'jpg'; // el legacy busca .jpg, no .jpeg
+        }
 
-        foreach (['jpg', 'jpeg', 'png', 'pdf'] as $oldExt) {
-            $oldFile = $dir . '/' . $subdir . '.' . $oldExt;
-            if (file_exists($oldFile)) {
-                @unlink($oldFile);
+        // Limpiar boletas previas, incluido el nombre 'efectivo' usado antes.
+        foreach (['deposito', 'efectivo'] as $prev) {
+            foreach (['jpg', 'jpeg', 'png', 'pdf'] as $oldExt) {
+                $oldFile = $dir . '/' . $prev . '.' . $oldExt;
+                if (file_exists($oldFile)) {
+                    @unlink($oldFile);
+                }
             }
         }
 
         $file->move($dir, $subdir . '.' . $ext);
 
-        $url = env('CGR_PUBLIC_URL', 'https://cgr.owl-tech.net') . '/boletas/' . $codigo . '/' . $subdir . '.' . $ext;
+        $url = rtrim((string) env('CGR_PUBLIC_URL', 'https://cgr.owl-tech.net'), '/') . '/boletas/' . $codigo . '/' . $subdir . '.' . $ext;
 
-        return ['success' => true, 'message' => 'Comprobante subido correctamente.', 'data' => ['url' => $url]];
+        return ['success' => true, 'message' => 'Comprobante subido correctamente.', 'data' => ['url' => $url, 'tieneBoleta' => true]];
     }
 
     private function registrarAsientoContablePagoRemesa(
@@ -5415,7 +5524,9 @@ HTML;
             }
         }
 
-        $result = array_map(function ($r) use ($pagosLocal, $preprocesoLocal, $estadoMap) {
+        $boletas = $this->estadoBoletas($codigos);
+
+        $result = array_map(function ($r) use ($pagosLocal, $preprocesoLocal, $estadoMap, $boletas) {
             $cod = (int) $r['codigo'];
             $est = (int) $r['estado'];
             $pago = $pagosLocal[$cod] ?? null;
@@ -5440,6 +5551,8 @@ HTML;
                 'cajero'          => $pago['cajero'] ?? ($pp['cajero'] ?? null),
                 'agenciaPago'     => $pago['agencia_pago'] ?? ($pp['agencia_pp'] ?? null),
                 'fechaPreproceso' => $pp['fec_crea_preproceso'] ?? null,
+                'tieneBoleta'     => $boletas[$cod]['tiene'] ?? false,
+                'boletaUrl'       => $boletas[$cod]['url'] ?? null,
             ];
         }, $remesas);
 
@@ -5450,6 +5563,164 @@ HTML;
         }
 
         return $result;
+    }
+
+    /**
+     * Estado de la boleta/comprobante de cada remesa, por existencia de archivo
+     * en CGR_PUBLIC_PATH/boletas/{codigo}/ (igual que control_comprobante del
+     * legacy). En entornos sin ese filesystem (p.ej. local) todas salen sin boleta.
+     *
+     * @param int[] $codigos
+     * @return array<int,array{tiene:bool,url:?string}>
+     */
+    private function estadoBoletas(array $codigos): array
+    {
+        $root = rtrim((string) env('CGR_PUBLIC_PATH', '/home/u752765750/domains/cgr.owl-tech.net/public_html'), '/');
+        $urlBase = rtrim((string) env('CGR_PUBLIC_URL', 'https://cgr.owl-tech.net'), '/');
+
+        $out = [];
+        foreach (array_unique(array_map('intval', $codigos)) as $cod) {
+            $url = null;
+            foreach (['deposito', 'efectivo'] as $sub) {
+                foreach (['pdf', 'jpg', 'jpeg', 'png'] as $ext) {
+                    if (is_file("{$root}/boletas/{$cod}/{$sub}.{$ext}")) {
+                        $url = "{$urlBase}/boletas/{$cod}/{$sub}.{$ext}";
+                        break 2;
+                    }
+                }
+            }
+            $out[$cod] = ['tiene' => $url !== null, 'url' => $url];
+        }
+        return $out;
+    }
+
+    /** Estado de boleta de una sola remesa (para endpoint puntual). */
+    public function estadoBoletaRemesa(int $codigo): array
+    {
+        $estado = $this->estadoBoletas([$codigo])[$codigo] ?? ['tiene' => false, 'url' => null];
+        return ['tieneBoleta' => $estado['tiene'], 'boletaUrl' => $estado['url']];
+    }
+
+    /** Comisión de pago (com_pag) del contrato de corresponsalía vigente a la fecha. */
+    private function comPagVigente(string $fecha, array &$cache): float
+    {
+        $dia = substr($fecha, 0, 10) ?: date('Y-m-d');
+        if (array_key_exists($dia, $cache)) {
+            return $cache[$dia];
+        }
+        $row = DB::selectOne("
+            SELECT com_pag FROM corresponsalia
+            WHERE DATE(:f) BETWEEN fecha_ini_contrato AND fecha_fin_contrato
+            ORDER BY fecha_ini_contrato DESC LIMIT 1
+        ", [':f' => $dia]);
+        return $cache[$dia] = (float) ($row['com_pag'] ?? 1);
+    }
+
+    /**
+     * Conciliación de remesas al exterior: remesas pagadas (estado=1) en el
+     * rango por FECHA DE PAGO, con datos del pago local, la comisión a cobrar al
+     * corresponsal (comisión × com_pag) y el estado de la boleta. Equivale a
+     * reporte_conciliacion_remesa_dia del legacy, pero leyendo Chile por conexión
+     * directa (sin ws_con.php / SQL por HTTP). Alcance: la agencia del usuario.
+     */
+    public function conciliacionRemesas(int $idAgencia, string $desde, string $hasta): array
+    {
+        $remesas = DB::select("
+            SELECT codigo, id_operacion, correlativo_pais, id_destino, moneda, envio,
+                   comision, comision_bob, tipo_cambio, usuario_financiero, destinatario,
+                   doc_des, abr_ori, abr_des, fec_crea_remesa, fec_mod_remesa
+            FROM tmp_reporte_remesa
+            WHERE estado = 1
+              AND id_destino = :ag
+              AND DATE(fec_mod_remesa) BETWEEN :desde AND :hasta
+            ORDER BY fec_mod_remesa
+        ", [':ag' => $idAgencia, ':desde' => $desde, ':hasta' => $hasta], 'chile');
+
+        $codigos = array_unique(array_map(fn ($r) => (int) $r['codigo'], $remesas));
+
+        $pagosLocal = [];
+        if (!empty($codigos)) {
+            $codigoList = implode(',', array_map('intval', $codigos));
+            $pagos = DB::select("
+                SELECT p.codigo, p.id_pago, p.fec_crea_pago, p.id_forma_pago,
+                       u.login_usu AS cajero, a.descripcion AS agencia_pago
+                FROM pago p
+                LEFT JOIN usuario u ON u.cod_usuario = p.cod_usuario
+                LEFT JOIN agencia a ON a.id_agencia = p.id_agencia
+                WHERE p.codigo IN ({$codigoList})
+                  AND p.id_tipo_pago = 1
+                  AND p.id_operacion IN (4, 7, 8, 16)
+            ");
+            foreach ($pagos as $p) {
+                $pagosLocal[(int) $p['codigo']] = $p;
+            }
+        }
+
+        $boletas = $this->estadoBoletas($codigos);
+        $comPagCache = [];
+
+        $rows = [];
+        $totales = ['montoBob' => 0.0, 'montoUsd' => 0.0, 'comisionCobrar' => 0.0, 'conBoleta' => 0, 'sinBoleta' => 0];
+
+        foreach ($remesas as $r) {
+            $cod = (int) $r['codigo'];
+            $pago = $pagosLocal[$cod] ?? null;
+            $moneda = strtoupper(trim((string) ($r['moneda'] ?? 'BOB')));
+            $envio = round((float) ($r['envio'] ?? 0), 2);
+            $tc = (float) ($r['tipo_cambio'] ?? 0);
+
+            // Comisión homogeneizada (igual que el legacy): USD → comision/tc; otra → comision_bob.
+            if ($moneda === 'USD') {
+                $comision = $tc > 0 ? round((float) $r['comision'] / $tc, 2) : round((float) $r['comision'], 2);
+            } else {
+                $comision = round((float) ($r['comision_bob'] ?? 0), 2);
+            }
+
+            $fechaPago = $pago['fec_crea_pago'] ?? ($r['fec_mod_remesa'] ?? '');
+            $comPag = $this->comPagVigente($fechaPago ?: $hasta, $comPagCache);
+            $comisionCobrar = round($comision * $comPag, 2);
+
+            $tieneBoleta = $boletas[$cod]['tiene'] ?? false;
+            if ($tieneBoleta) { $totales['conBoleta']++; } else { $totales['sinBoleta']++; }
+            if ($moneda === 'USD') { $totales['montoUsd'] += $envio; } else { $totales['montoBob'] += $envio; }
+            $totales['comisionCobrar'] += $comisionCobrar;
+
+            $rows[] = [
+                'codigo'          => $cod,
+                'correlativoPais' => $r['correlativo_pais'] ?? '',
+                'fechaEnvio'      => $r['fec_crea_remesa'] ?? '',
+                'origen'          => $r['abr_ori'] ?? '',
+                'destino'         => $r['abr_des'] ?? '',
+                'fechaPago'       => $fechaPago,
+                'formaPago'       => $pago ? (int) $pago['id_forma_pago'] : null,
+                'formaPagoDesc'   => $pago ? ((int) $pago['id_forma_pago'] === 2 ? 'Deposito' : 'Efectivo') : '-',
+                'operador'        => $pago['cajero'] ?? '',
+                'agenciaPago'     => $pago['agencia_pago'] ?? '',
+                'moneda'          => $moneda,
+                'montoEnviado'    => $envio,
+                'comision'        => $comision,
+                'comPagPorc'      => round($comPag * 100, 2),
+                'comisionCobrar'  => $comisionCobrar,
+                'remitente'       => $r['usuario_financiero'] ?? '',
+                'destinatario'    => $r['destinatario'] ?? '',
+                'docDestinatario' => $r['doc_des'] ?? '',
+                'idPago'          => $pago ? (int) $pago['id_pago'] : null,
+                'tieneBoleta'     => $tieneBoleta,
+                'boletaUrl'       => $boletas[$cod]['url'] ?? null,
+            ];
+        }
+
+        return [
+            'rows' => $rows,
+            'totales' => [
+                'registros'      => count($rows),
+                'montoBob'       => round($totales['montoBob'], 2),
+                'montoUsd'       => round($totales['montoUsd'], 2),
+                'comisionCobrar' => round($totales['comisionCobrar'], 2),
+                'conBoleta'      => $totales['conBoleta'],
+                'sinBoleta'      => $totales['sinBoleta'],
+            ],
+        ];
     }
 
     public function reintentarSyncChile(): array
@@ -5480,10 +5751,19 @@ HTML;
 
             try {
                 if ($p['tipo'] === 'pago_remesa') {
-                    $nuevoEstado = $payload['estado'] ?? 1;
-                    DB::execute("
-                        UPDATE tmp_reporte_remesa SET estado = :estado WHERE codigo = :c
-                    ", [':estado' => $nuevoEstado, ':c' => (int) $p['codigo']], 'chile');
+                    $comando = isset($payload['comando']) ? (int) $payload['comando'] : null;
+                    if ($comando !== null) {
+                        // Registros nuevos: reintentar la misma notificación ws.php.
+                        if (!$this->notificarChileWs($comando, (int) $p['codigo'])) {
+                            throw new \RuntimeException('Chile no confirmó la operación vía ws.php.');
+                        }
+                    } else {
+                        // Compatibilidad con registros encolados antes de ws.php.
+                        $nuevoEstado = $payload['estado'] ?? 1;
+                        DB::execute("
+                            UPDATE tmp_reporte_remesa SET estado = :estado WHERE codigo = :c
+                        ", [':estado' => $nuevoEstado, ':c' => (int) $p['codigo']], 'chile');
+                    }
                 }
 
                 DB::execute("

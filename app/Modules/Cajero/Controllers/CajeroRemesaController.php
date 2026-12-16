@@ -475,10 +475,12 @@ class CajeroRemesaController extends ApiController
             return $this->error('Archivo de comprobante es requerido', 400);
         }
 
-        $allowedExt = ['pdf', 'jpg', 'jpeg', 'png'];
+        // Solo PDF/JPG: es lo que el sistema legacy (CGR) puede mostrar en su
+        // conciliación (imprime_comprobante.php lee deposito.pdf|jpg).
+        $allowedExt = ['pdf', 'jpg', 'jpeg'];
         $ext = strtolower($file->getClientOriginalExtension());
         if (!in_array($ext, $allowedExt)) {
-            return $this->error('Formato no permitido. Use: ' . implode(', ', $allowedExt), 400);
+            return $this->error('Formato no permitido. Use PDF o JPG.', 400);
         }
 
         if ($file->getSize() > 5 * 1024 * 1024) {
@@ -512,6 +514,23 @@ class CajeroRemesaController extends ApiController
         return $this->ok($records);
     }
 
+    public function conciliacionRemesas(Request $request): JsonResponse
+    {
+        $claims    = $this->claims($request);
+        $idAgencia = $claims['agencia']['id_agencia'];
+
+        $desde = $request->query('desde', date('Y-m-d'));
+        $hasta = $request->query('hasta', $desde);
+
+        $result = $this->service->conciliacionRemesas($idAgencia, $desde, $hasta);
+        return $this->ok($result);
+    }
+
+    public function estadoBoletaRemesa(Request $request, int $codigo): JsonResponse
+    {
+        return $this->ok($this->service->estadoBoletaRemesa($codigo));
+    }
+
     public function confirmarPreproceso(Request $request): JsonResponse
     {
         $claims      = $this->claims($request);
@@ -531,6 +550,36 @@ class CajeroRemesaController extends ApiController
         }
 
         $result = $this->service->confirmarPreproceso(
+            $codUsuario, $loginUsuario, $idAgencia,
+            $codigo, $ip, $uuid
+        );
+
+        if (!$result['success']) {
+            return $this->error($result['message'], 422);
+        }
+
+        return $this->ok($result['data'], $result['message']);
+    }
+
+    public function revertirPreproceso(Request $request): JsonResponse
+    {
+        $claims       = $this->claims($request);
+        $codUsuario   = $claims['user']['cod_usuario'];
+        $loginUsuario = $claims['user']['login'] ?? $claims['user']['login_usu'] ?? '';
+        $idAgencia    = $claims['agencia']['id_agencia'];
+
+        $codigo = (int) $request->input('codigo');
+        $uuid   = $request->input('uuid');
+        $ip     = $request->ip();
+
+        if (!$codigo) {
+            return $this->error('Codigo de remesa es requerido', 400);
+        }
+        if (!$uuid) {
+            return $this->error('UUID es requerido', 400);
+        }
+
+        $result = $this->service->revertirPreproceso(
             $codUsuario, $loginUsuario, $idAgencia,
             $codigo, $ip, $uuid
         );
