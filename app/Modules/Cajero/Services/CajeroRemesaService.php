@@ -9,6 +9,10 @@ use Illuminate\Support\Facades\Http;
 class CajeroRemesaService
 {
     private const CHILE_API_TIMEOUT = 5;
+
+    /** Timeout (s) por cada verificación HEAD de boleta contra CGR_PUBLIC_URL. */
+    private const BOLETA_HTTP_TIMEOUT = 4;
+
     private const CACHE_TTL_HOURS = 4;
 
     private const IVA_PORCENTAJE = 13;
@@ -5566,9 +5570,14 @@ HTML;
     }
 
     /**
-     * Estado de la boleta/comprobante de cada remesa, por existencia de archivo
-     * en CGR_PUBLIC_PATH/boletas/{codigo}/ (igual que control_comprobante del
-     * legacy). En entornos sin ese filesystem (p.ej. local) todas salen sin boleta.
+     * Estado de la boleta/comprobante de cada remesa (igual que control_comprobante
+     * del legacy: existencia de boletas/{codigo}/{deposito|efectivo}.{ext}).
+     *
+     * Dos capas: primero el filesystem (rápido, sirve si el proceso comparte disco
+     * con CGR, p.ej. CLI/cron) y, para lo no encontrado, un fallback por HTTP. En
+     * producción el PHP web del API no puede leer la carpeta de CGR por filesystem
+     * (open_basedir por dominio en Hostinger), pero esos archivos sí se sirven por
+     * web, así que se verifican con HEAD en paralelo contra CGR_PUBLIC_URL.
      *
      * @param int[] $codigos
      * @return array<int,array{tiene:bool,url:?string}>
@@ -5579,19 +5588,85 @@ HTML;
         $urlBase = rtrim((string) env('CGR_PUBLIC_URL', 'https://cgr.owl-tech.net'), '/');
 
         $out = [];
+        $pendientes = [];
         foreach (array_unique(array_map('intval', $codigos)) as $cod) {
             $url = null;
+            // Ruta rápida: filesystem. El '@' silencia el warning de open_basedir
+            // cuando el proceso no puede leer la carpeta de CGR.
             foreach (['deposito', 'efectivo'] as $sub) {
                 foreach (['pdf', 'jpg', 'jpeg', 'png'] as $ext) {
-                    if (is_file("{$root}/boletas/{$cod}/{$sub}.{$ext}")) {
+                    if (@is_file("{$root}/boletas/{$cod}/{$sub}.{$ext}")) {
                         $url = "{$urlBase}/boletas/{$cod}/{$sub}.{$ext}";
                         break 2;
                     }
                 }
             }
-            $out[$cod] = ['tiene' => $url !== null, 'url' => $url];
+            if ($url !== null) {
+                $out[$cod] = ['tiene' => true, 'url' => $url];
+            } else {
+                $out[$cod] = ['tiene' => false, 'url' => null];
+                $pendientes[] = $cod;
+            }
         }
+
+        if (!empty($pendientes)) {
+            $this->resolverBoletasHttp($pendientes, $urlBase, $out);
+        }
+
         return $out;
+    }
+
+    /**
+     * Fallback por HTTP: verifica con HEAD en paralelo qué códigos tienen boleta
+     * publicada en CGR_PUBLIC_URL/boletas/{codigo}/{deposito|efectivo}.{ext}, y
+     * actualiza $out solo para los que respondan 200. Prueba primero deposito.pdf
+     * y deposito.jpg (cubren casi todo) para minimizar peticiones; si CGR no
+     * responde por HTTP a ninguno, no insiste y los deja sin boleta.
+     *
+     * @param int[] $codigos
+     * @param array<int,array{tiene:bool,url:?string}> $out
+     */
+    private function resolverBoletasHttp(array $codigos, string $urlBase, array &$out): void
+    {
+        $pendientes = array_values(array_unique(array_map('intval', $codigos)));
+
+        foreach (['deposito', 'efectivo'] as $sub) {
+            foreach (['pdf', 'jpg', 'jpeg', 'png'] as $ext) {
+                if (empty($pendientes)) {
+                    return;
+                }
+
+                $responses = Http::pool(fn ($pool) => array_map(
+                    fn ($cod) => $pool->as('c' . $cod)
+                        ->connectTimeout(self::BOLETA_HTTP_TIMEOUT)
+                        ->timeout(self::BOLETA_HTTP_TIMEOUT)
+                        ->withOptions(['verify' => false])
+                        ->head("{$urlBase}/boletas/{$cod}/{$sub}.{$ext}"),
+                    $pendientes
+                ));
+
+                $sigue = [];
+                $huboRespuestaHttp = false;
+                foreach ($pendientes as $cod) {
+                    $resp = $responses['c' . $cod] ?? null;
+                    if ($resp instanceof \Illuminate\Http\Client\Response) {
+                        $huboRespuestaHttp = true;
+                        if ($resp->status() === 200) {
+                            $out[$cod] = ['tiene' => true, 'url' => "{$urlBase}/boletas/{$cod}/{$sub}.{$ext}"];
+                            continue;
+                        }
+                    }
+                    $sigue[] = $cod;
+                }
+                $pendientes = $sigue;
+
+                // CGR no respondió por HTTP a ninguno (host caído/inaccesible): no
+                // tiene sentido seguir probando combinaciones.
+                if (!$huboRespuestaHttp) {
+                    return;
+                }
+            }
+        }
     }
 
     /** Estado de boleta de una sola remesa (para endpoint puntual). */
