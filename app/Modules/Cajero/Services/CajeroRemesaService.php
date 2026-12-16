@@ -5636,14 +5636,19 @@ HTML;
                     return;
                 }
 
-                $responses = Http::pool(fn ($pool) => array_map(
-                    fn ($cod) => $pool->as('c' . $cod)
-                        ->connectTimeout(self::BOLETA_HTTP_TIMEOUT)
-                        ->timeout(self::BOLETA_HTTP_TIMEOUT)
-                        ->withOptions(['verify' => false])
-                        ->head("{$urlBase}/boletas/{$cod}/{$sub}.{$ext}"),
-                    $pendientes
-                ));
+                try {
+                    $responses = Http::pool(fn ($pool) => array_map(
+                        fn ($cod) => $pool->as('c' . $cod)
+                            ->timeout(self::BOLETA_HTTP_TIMEOUT)
+                            ->withOptions(['verify' => false, 'connect_timeout' => self::BOLETA_HTTP_TIMEOUT])
+                            ->head("{$urlBase}/boletas/{$cod}/{$sub}.{$ext}"),
+                        $pendientes
+                    ));
+                } catch (\Throwable $e) {
+                    // La boleta es informativa: ante cualquier fallo se deja lo
+                    // pendiente como "sin boleta"; nunca se tumba el reporte.
+                    return;
+                }
 
                 $sigue = [];
                 $huboRespuestaHttp = false;
