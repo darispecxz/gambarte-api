@@ -531,6 +531,25 @@ class CajeroRemesaController extends ApiController
         return $this->ok($this->service->estadoBoletaRemesa($codigo));
     }
 
+    /**
+     * Sirve la boleta de la remesa desde el propio API (inline), para que el POS
+     * la incruste vía blob same-origin sin el bloqueo de iframe cross-origin de CGR.
+     */
+    public function verBoletaPagoRemesa(Request $request, int $codigo)
+    {
+        $result = $this->service->boletaBinariaRemesa($codigo);
+        if (!$result) {
+            return $this->error('No se encontró la boleta de esta remesa', 404);
+        }
+
+        return response($result['binary'], 200, [
+            'Content-Type'        => $result['mime'],
+            'Content-Disposition' => "inline; filename=\"boleta-{$codigo}.{$result['ext']}\"",
+            'Content-Length'      => strlen($result['binary']),
+            'Cache-Control'       => 'no-store',
+        ]);
+    }
+
     public function confirmarPreproceso(Request $request): JsonResponse
     {
         $claims      = $this->claims($request);

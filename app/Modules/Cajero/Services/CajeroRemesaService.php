@@ -49,16 +49,22 @@ class CajeroRemesaService
     // Replica el flujo del sistema legacy: el pago en el POS se notifica al
     // corresponsal (Chile) llamando al web service, que es quien actualiza el
     // estado de la remesa con su propia lógica. Comandos (idénticos al legacy):
-    //   3  pago CGR efectivo   (id_operacion == 4)
-    //   5  pago SIG            (otros id_operacion)
+    //   3  pago CGR efectivo
     //   12 preproceso depósito (estado → En Proceso)
     //   15 confirmación depósito (pago acreditado)
     //   16 reversión de preproceso
+    // Solo operamos remesas CGR (las SIG ya no se utilizan).
     private const WS_PAGO_CGR          = 3;
-    private const WS_PAGO_SIG          = 5;
     private const WS_PREPROCESO        = 12;
     private const WS_CONFIRMA_DEPOSITO = 15;
     private const WS_REVERSION         = 16;
+
+    // id_operacion del registro de pago (código de Bolivia, no el de la remesa
+    // en Chile), igual que el legacy: 4 = pago CGR en efectivo, 7 = pago CGR por
+    // depósito. Son los valores que esperan los reportes y las verificaciones
+    // de pago (p.ej. conciliación, duplicados): id_operacion IN (4, 7, ...).
+    private const OP_PAGO_CGR_EFECTIVO = 4;
+    private const OP_PAGO_CGR_DEPOSITO = 7;
 
     /**
      * Invoca el web service de Chile con el comando indicado, tal como el
@@ -4620,7 +4626,7 @@ HTML;
                 )
             ", [
                 ':codigo'    => $codigo,
-                ':op'        => $idOperacion,
+                ':op'        => self::OP_PAGO_CGR_EFECTIVO,
                 ':ag'        => $idAgencia,
                 ':usr'       => $codUsuario,
                 ':mon'       => $monRec,
@@ -4715,10 +4721,9 @@ HTML;
             // Depósito: solo ws.php (cmd 12); él deja la remesa "En Proceso" (estado 7).
             $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, self::WS_PREPROCESO, 7, false);
         } else {
-            // Efectivo: pago inmediato. CGR usa el comando 3; SIG el comando 5.
+            // Efectivo CGR: pago inmediato con comando 3.
             // Como el legacy (pago_remesa.php): ws.php + UPDATE directo estado = 1.
-            $comando = $idOperacion === 4 ? self::WS_PAGO_CGR : self::WS_PAGO_SIG;
-            $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, $comando, 1, true);
+            $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, self::WS_PAGO_CGR, 1, true);
         }
 
         return $resultado;
@@ -4817,7 +4822,7 @@ HTML;
                 )
             ", [
                 ':codigo'    => $codigo,
-                ':op'        => $idOperacion,
+                ':op'        => self::OP_PAGO_CGR_DEPOSITO,
                 ':ag'        => $idAgencia,
                 ':usr'       => $codUsuario,
                 ':mon'       => $monRec,
@@ -5713,6 +5718,59 @@ HTML;
     {
         $estado = $this->estadoBoletas([$codigo])[$codigo] ?? ['tiene' => false, 'url' => null];
         return ['tieneBoleta' => $estado['tiene'], 'boletaUrl' => $estado['url']];
+    }
+
+    /**
+     * Devuelve el contenido binario de la boleta de una remesa para servirla
+     * desde el propio API. Así el POS la incrusta vía blob same-origin y evita
+     * el bloqueo de iframe cross-origin de CGR (X-Frame-Options / ERR_BLOCKED_BY_RESPONSE).
+     * Busca primero en el disco compartido (CGR_PUBLIC_PATH) y, si no está, la
+     * descarga por HTTP desde CGR_PUBLIC_URL (caso cgrapi en otro host). null si no existe.
+     *
+     * @return array{binary:string,mime:string,ext:string}|null
+     */
+    public function boletaBinariaRemesa(int $codigo): ?array
+    {
+        $mimes = [
+            'pdf'  => 'application/pdf',
+            'jpg'  => 'image/jpeg',
+            'jpeg' => 'image/jpeg',
+            'png'  => 'image/png',
+        ];
+
+        // 1) Disco compartido con CGR.
+        $root = rtrim((string) env('CGR_PUBLIC_PATH', '/home/u752765750/domains/cgr.owl-tech.net/public_html'), '/');
+        foreach (['deposito', 'efectivo'] as $sub) {
+            foreach (array_keys($mimes) as $ext) {
+                $path = "{$root}/boletas/{$codigo}/{$sub}.{$ext}";
+                if (@is_file($path)) {
+                    $bin = @file_get_contents($path);
+                    if ($bin !== false && $bin !== '') {
+                        return ['binary' => $bin, 'mime' => $mimes[$ext], 'ext' => $ext];
+                    }
+                }
+            }
+        }
+
+        // 2) Fallback por HTTP desde CGR (cgrapi en otro host que CGR).
+        $urlBase = rtrim((string) env('CGR_PUBLIC_URL', 'https://cgr.owl-tech.net'), '/');
+        foreach (['deposito', 'efectivo'] as $sub) {
+            foreach (array_keys($mimes) as $ext) {
+                try {
+                    $resp = Http::timeout(self::BOLETA_HTTP_TIMEOUT)
+                        ->withOptions(['verify' => false, 'connect_timeout' => self::BOLETA_HTTP_TIMEOUT])
+                        ->get("{$urlBase}/boletas/{$codigo}/{$sub}.{$ext}");
+                } catch (\Throwable $e) {
+                    // CGR inaccesible: la boleta no está disponible por ahora.
+                    return null;
+                }
+                if ($resp->status() === 200 && $resp->body() !== '') {
+                    return ['binary' => $resp->body(), 'mime' => $mimes[$ext], 'ext' => $ext];
+                }
+            }
+        }
+
+        return null;
     }
 
     /** Comisión de pago (com_pag) del contrato de corresponsalía vigente a la fecha. */
