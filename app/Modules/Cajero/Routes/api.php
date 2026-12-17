@@ -119,6 +119,8 @@ Route::prefix('cajero')->middleware(['jwt', 'role:1,2,4,6'])->group(function () 
     Route::get('/conciliacion-remesas',    [CajeroRemesaController::class, 'conciliacionRemesas']);
     Route::get('/estado-boleta-remesa/{codigo}', [CajeroRemesaController::class, 'estadoBoletaRemesa'])
          ->where('codigo', '[0-9]+');
+    Route::get('/ver-boleta-pago-remesa/{codigo}', [CajeroRemesaController::class, 'verBoletaPagoRemesa'])
+         ->where('codigo', '[0-9]+');
     Route::post('/confirmar-preproceso',   [CajeroRemesaController::class, 'confirmarPreproceso']);
     Route::post('/revertir-preproceso',    [CajeroRemesaController::class, 'revertirPreproceso']);
     Route::post('/subir-boleta-pago-remesa', [CajeroRemesaController::class, 'subirBoletaPagoRemesa']);
