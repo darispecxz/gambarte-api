@@ -86,18 +86,39 @@ class CajeroRemesaService
     }
 
     /**
-     * Notifica el pago a Chile vía ws.php y, si la sincronización está pausada
-     * o falla, encola el intento en pos_sync_chile_pendiente para reintento.
-     * Devuelve true si Chile confirmó la operación en línea.
+     * Sincroniza una operación de remesa con Chile igual que el legacy.
+     *
+     * - Pago efectivo (cmd 3/5) y confirmación de depósito (cmd 15): el legacy
+     *   notifica vía ws.php Y hace un UPDATE directo de tmp_reporte_remesa.estado
+     *   (pago_remesa.php:285 / paga_deposito.php:121). Ese UPDATE es lo que saca
+     *   el giro de "pendiente". Para estos casos $updateDirecto = true.
+     * - Preproceso (cmd 12) y reversión (cmd 16): el legacy solo llama a ws.php,
+     *   que es quien cambia el estado en Chile. $updateDirecto = false.
+     *
+     * Si la sincronización está pausada o falla, encola el intento en
+     * pos_sync_chile_pendiente para reintento. Devuelve true si se sincronizó.
      */
-    private function sincronizarPagoChile(int $codigo, int $comando, int $estadoFallback): bool
+    private function sincronizarPagoChile(int $codigo, int $comando, int $estado, bool $updateDirecto = false): bool
     {
         if ($this->chileSyncPausado()) {
-            $this->encolarSyncChile($codigo, $comando, $estadoFallback);
+            $this->encolarSyncChile($codigo, $comando, $estado, $updateDirecto);
             return false;
         }
 
         try {
+            if ($updateDirecto) {
+                // Pago/confirmación: ws.php es best-effort (el legacy ignora su
+                // respuesta); el estado del reporte lo fija el UPDATE directo.
+                try {
+                    $this->notificarChileWs($comando, $codigo);
+                } catch (\Throwable $e) {
+                    report($e);
+                }
+                $this->actualizarEstadoRemesaChile($codigo, $estado);
+                return true;
+            }
+
+            // Preproceso/reversión: ws.php es la sincronización en sí misma.
             if ($this->notificarChileWs($comando, $codigo)) {
                 return true;
             }
@@ -105,18 +126,31 @@ class CajeroRemesaService
             report($e);
         }
 
-        $this->encolarSyncChile($codigo, $comando, $estadoFallback);
+        $this->encolarSyncChile($codigo, $comando, $estado, $updateDirecto);
         return false;
     }
 
-    private function encolarSyncChile(int $codigo, int $comando, int $estado): void
+    /**
+     * UPDATE directo del estado de la remesa en Chile (tmp_reporte_remesa),
+     * réplica de pago_remesa.php:285 / paga_deposito.php:121 del legacy.
+     */
+    private function actualizarEstadoRemesaChile(int $codigo, int $estado): void
+    {
+        DB::execute(
+            "UPDATE tmp_reporte_remesa SET estado = :estado, fec_mod_remesa = :fecha WHERE codigo = :codigo",
+            [':estado' => $estado, ':fecha' => date('Y-m-d H:i:s'), ':codigo' => $codigo],
+            'chile'
+        );
+    }
+
+    private function encolarSyncChile(int $codigo, int $comando, int $estado, bool $updateDirecto = false): void
     {
         DB::execute("
             INSERT INTO pos_sync_chile_pendiente (tipo, codigo, payload, estado, created_at)
             VALUES ('pago_remesa', :codigo, :payload, 'pendiente', :fecha)
         ", [
             ':codigo'  => $codigo,
-            ':payload' => json_encode(['comando' => $comando, 'estado' => $estado]),
+            ':payload' => json_encode(['comando' => $comando, 'estado' => $estado, 'update_directo' => $updateDirecto]),
             ':fecha'   => date('Y-m-d H:i:s'),
         ]);
     }
@@ -4676,18 +4710,17 @@ HTML;
             return $resultado;
         }
 
-        // 7. Sincronizar con Chile vía ws.php (igual que el legacy).
+        // 7. Sincronizar con Chile igual que el legacy.
         if ($resultado['preproceso'] ?? false) {
-            // Depósito: la remesa queda "En Proceso" hasta confirmar el depósito.
-            $comando = self::WS_PREPROCESO;
-            $estadoFallback = 7;
+            // Depósito: solo ws.php (cmd 12); él deja la remesa "En Proceso" (estado 7).
+            $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, self::WS_PREPROCESO, 7, false);
         } else {
             // Efectivo: pago inmediato. CGR usa el comando 3; SIG el comando 5.
+            // Como el legacy (pago_remesa.php): ws.php + UPDATE directo estado = 1.
             $comando = $idOperacion === 4 ? self::WS_PAGO_CGR : self::WS_PAGO_SIG;
-            $estadoFallback = 1;
+            $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, $comando, 1, true);
         }
 
-        $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, $comando, $estadoFallback);
         return $resultado;
     }
 
@@ -4890,8 +4923,9 @@ HTML;
             return $resultado;
         }
 
-        // Sincronizar con Chile vía ws.php: confirmación de depósito (comando 15).
-        $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, self::WS_CONFIRMA_DEPOSITO, 1);
+        // Confirmación de depósito, como el legacy (paga_deposito.php):
+        // ws.php (cmd 15) + UPDATE directo estado = 1.
+        $resultado['data']['chile_synced'] = $this->sincronizarPagoChile($codigo, self::WS_CONFIRMA_DEPOSITO, 1, true);
         return $resultado;
     }
 
@@ -5832,8 +5866,17 @@ HTML;
             try {
                 if ($p['tipo'] === 'pago_remesa') {
                     $comando = isset($payload['comando']) ? (int) $payload['comando'] : null;
-                    if ($comando !== null) {
-                        // Registros nuevos: reintentar la misma notificación ws.php.
+                    $updateDirecto = (bool) ($payload['update_directo'] ?? false);
+                    if ($comando !== null && $updateDirecto) {
+                        // Pago/confirmación: ws.php best-effort + UPDATE directo del estado.
+                        try {
+                            $this->notificarChileWs($comando, (int) $p['codigo']);
+                        } catch (\Throwable $e) {
+                            report($e);
+                        }
+                        $this->actualizarEstadoRemesaChile((int) $p['codigo'], (int) ($payload['estado'] ?? 1));
+                    } elseif ($comando !== null) {
+                        // Preproceso/reversión: ws.php es la sincronización en sí.
                         if (!$this->notificarChileWs($comando, (int) $p['codigo'])) {
                             throw new \RuntimeException('Chile no confirmó la operación vía ws.php.');
                         }
