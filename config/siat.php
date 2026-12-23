@@ -10,4 +10,13 @@ return [
 
     // 1=produccion, 2=pruebas/piloto.
     'codigo_ambiente' => (int) env('SIAT_CODIGO_AMBIENTE', 1),
+
+    /*
+     * Dominio base del consultor de QR de SIAT. Debe seguir el mismo ambiente
+     * que la facturacion: produccion (1) usa el sitio real, pruebas (2) el
+     * piloto. De lo contrario el QR de una factura real apunta al piloto.
+     */
+    'qr_base_url' => ((int) env('SIAT_CODIGO_AMBIENTE', 1)) === 2
+        ? 'https://piloto.siat.impuestos.gob.bo'
+        : 'https://siat.impuestos.gob.bo',
 ];

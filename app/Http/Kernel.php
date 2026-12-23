@@ -12,7 +12,8 @@ class Kernel extends HttpKernel
 
     protected $middlewareGroups = [
         'api' => [
-            'throttle:120,1',
+            // Límite general POR USUARIO (token JWT), no por IP. Ver RouteServiceProvider.
+            'throttle:api',
             \Illuminate\Routing\Middleware\SubstituteBindings::class,
         ],
     ];
