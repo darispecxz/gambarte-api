@@ -360,7 +360,10 @@ class CajeroGiroService
                 return ['success' => false, 'message' => 'El país de origen es obligatorio para extranjeros.'];
             }
         } else {
-            if ((int) ($cliente['id_expedicion'] ?? 0) <= 0) {
+            // La expedición sólo aplica a la Cédula de Identidad nacional (tipo 1);
+            // documentos como la Cédula de Extranjero o el Pasaporte no la tienen.
+            if ((int) ($cliente['id_tipo_doc_identidad'] ?? 0) === 1
+                && (int) ($cliente['id_expedicion'] ?? 0) <= 0) {
                 return ['success' => false, 'message' => 'La expedición del documento es obligatoria.'];
             }
             if (empty(trim($cliente['domicilio'] ?? ''))) {

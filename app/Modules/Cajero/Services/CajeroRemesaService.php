@@ -1504,7 +1504,10 @@ class CajeroRemesaService
                 return ['success' => false, 'message' => 'El país de origen es obligatorio para extranjeros.'];
             }
         } else {
-            if ((int) ($cliente['id_expedicion'] ?? 0) <= 0) {
+            // La expedición sólo aplica a la Cédula de Identidad nacional (tipo 1);
+            // documentos como la Cédula de Extranjero o el Pasaporte no la tienen.
+            if ((int) ($cliente['id_tipo_doc_identidad'] ?? 0) === 1
+                && (int) ($cliente['id_expedicion'] ?? 0) <= 0) {
                 return ['success' => false, 'message' => 'La expedición del documento es obligatoria.'];
             }
             if (empty(trim($cliente['domicilio'] ?? ''))) {
@@ -2776,7 +2779,8 @@ HTML;
         $n = function ($v) { return number_format($v, 2, ',', '.'); };
         $montoEnLetras = $this->montoALetras($importe);
 
-        $qrContent = "https://piloto.siat.impuestos.gob.bo/consulta/QR?nit={$nitEmpresa}&cuf={$cuf}&numero={$numero}&t=2";
+        $siatQrBase = rtrim((string) config('siat.qr_base_url'), '/');
+        $qrContent = "{$siatQrBase}/consulta/QR?nit={$nitEmpresa}&cuf={$cuf}&numero={$numero}&t=2";
         $qrBase64 = $this->generarQrBase64($qrContent);
 
         $html = <<<HTML
@@ -5407,11 +5411,28 @@ HTML;
             $montoGlosa   = number_format($monto, 2, ',', '.');
 
             // ─── ASIENTO 1: SC-PR (pago de la remesa al beneficiario) ───
-            // Numeración por tipo de documento, igual que el legacy.
-            $numeroScpr = (int) DB::scalar(
-                "SELECT COALESCE(MAX(numero), 0) FROM co_asientos WHERE codejercicio = :ej AND tipodocumento = 'SC-PR' AND idconcepto = :ag",
-                [':ej' => $codejercicio, ':ag' => $codAgencia], 'conta'
-            ) + 1;
+            // Numeración idéntica al legacy (pago_remesa.php / paga_deposito.php):
+            // un único numero de asiento por día y agencia para los pagos SC-PR.
+            // Si ya existe uno ese día para la agencia, se REUTILIZA; solo si no
+            // hay ninguno se genera el siguiente correlativo, tomando el MAX sobre
+            // todos los documentos 'SC-%' con fecha <= ese día.
+            // No se filtra por codejercicio (el legacy tampoco): el POS escribe en
+            // la MISMA BD de contabilidad que el CGR, y la numeración debe coincidir
+            // con la de las operaciones hechas desde el legacy.
+            $numeroDia = (int) DB::scalar(
+                "SELECT MAX(numero) FROM co_asientos
+                 WHERE idconcepto = :ag AND tipodocumento LIKE 'SC-PR' AND fecha = :f",
+                [':ag' => $codAgencia, ':f' => $fechaAsiento], 'conta'
+            );
+            if ($numeroDia === 0) {
+                $numeroScpr = (int) DB::scalar(
+                    "SELECT COALESCE(MAX(numero), 0) FROM co_asientos
+                     WHERE idconcepto = :ag AND tipodocumento LIKE 'SC-%' AND fecha <= :f",
+                    [':ag' => $codAgencia, ':f' => $fechaAsiento], 'conta'
+                ) + 1;
+            } else {
+                $numeroScpr = $numeroDia;
+            }
 
             $glosaScpr = mb_strtoupper("{$remitente} - {$beneficiario} - {$agenciaDesc} - PAGO DE REMESA CGR #{$codigo} DE {$monedaAbr} {$montoGlosa}");
 
