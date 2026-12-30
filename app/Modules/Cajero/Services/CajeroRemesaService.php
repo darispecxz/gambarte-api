@@ -1230,11 +1230,17 @@ class CajeroRemesaService
             $gambarteBob = 0;
         }
 
-        // Si la comisión viene incluida se descuenta del envío; si se cobra
-        // aparte, el destinatario recibe el importe completo ingresado.
-        $montoEntregaBob = $incluirComision ? $montoNetoBob : $montoEnviadoBob;
+        // El equivalente en USD/CLP que recibe el beneficiario se calcula
+        // SIEMPRE sobre el monto ingresado (bruto), igual que el legacy
+        // (`ComisionService::calcularComisionHabitualBOB`:
+        // `equivalente_usd = monto_enviado / tc_paralelo`, sin mirar
+        // `incluir_comision`). Con comisión incluida la comisión sale del
+        // spread del tipo de cambio paralelo y solo se desglosa para facturar
+        // el IVA; calcular el equivalente sobre el neto cotizaba el mismo
+        // envío ~5.4% más caro, porque el POS reinyecta esa diferencia al
+        // sondear el tipo de cambio (`resolverEquivalenteBob`).
         $tcParalelo = $this->getCotizacionParalelaLegacy($idAgencia, 1);
-        $equivalenteUsd = $montoEntregaBob / $tcParalelo;
+        $equivalenteUsd = $montoEnviadoBob / $tcParalelo;
 
         return [
             'porcentaje' => [
@@ -1267,7 +1273,7 @@ class CajeroRemesaService
             'monto_enviado_x' => $montoNetoBob,
             'is_preferencial' => false,
             'equivalente_usd' => $equivalenteUsd,
-            'total_clp' => $this->calcularTotalClpParaBob($montoEntregaBob, $tcParalelo, $idDestino),
+            'total_clp' => $this->calcularTotalClpParaBob($montoEnviadoBob, $tcParalelo, $idDestino),
             'tipo_cambio_clp' => $this->obtenerTcClpUsd($idDestino),
         ];
     }

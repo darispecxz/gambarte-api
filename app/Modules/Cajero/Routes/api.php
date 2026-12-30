@@ -8,6 +8,7 @@ use App\Modules\Cajero\Controllers\CajeroRemesaController;
 use App\Modules\Cajero\Controllers\CajeroFormularioUifController;
 use App\Modules\Cajero\Controllers\PosCuentaController;
 use App\Modules\Cajero\Controllers\HermesDocumentController;
+use App\Modules\Cajero\Controllers\HermesRemesaController;
 use App\Modules\Cajero\Controllers\CajeroHermesController;
 use App\Modules\POS\Controllers\HermesReportController;
 use Illuminate\Support\Facades\Route;
@@ -16,6 +17,14 @@ Route::prefix('integrations/hermes')->middleware('hermes.service')->group(functi
     Route::get('/documents/{type}/{id}', [HermesDocumentController::class, 'show'])
         ->where('type', 'change-invoice|remittance-receipt|remittance-invoice|remittance-payment-receipt|national-transfer-receipt|national-transfer-payment-receipt')
         ->where('id', '[0-9]+');
+});
+
+Route::prefix('integrations/hermes/remesa')->middleware('hermes.service:remesa-cotizacion:write')->group(function () {
+    Route::post('/cotizacion', [HermesRemesaController::class, 'cotizar']);
+    // Resuelve "quiero enviar el equivalente a 500 USD / 100000 CLP" al monto
+    // en BOB. No persiste nada: es solo cálculo, para que el canal pueda
+    // validar sus límites antes de emitir una cotización de verdad.
+    Route::post('/equivalencia', [HermesRemesaController::class, 'equivalencia']);
 });
 
 Route::prefix('integrations/hermes/reports')->middleware('hermes.service:reports:read')->group(function () {
